@@ -666,6 +666,7 @@ const ZH: Record<string, string> = {
   "Leave empty, or tick Instrumental, for a track with no vocals. Section tags:":
     "留空或勾选纯音乐，可生成无人声音轨。段落标签：",
   "Legacy text completions": "旧的文本补全接口",
+  "Tokens + hash (text only)": "词元和哈希（仅文本）",
   Library: "资料库",
   "Library exported. JSON includes all media; keep a backup outside this browser.":
     "资料库已导出。JSON 包含所有媒体；请在浏览器之外保留备份。",

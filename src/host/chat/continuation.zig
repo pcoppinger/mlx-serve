@@ -26,12 +26,17 @@ pub fn continuationRequested(messages: []const Message) bool {
 /// a prefill outright; trimming keeps the request serviceable, and only the
 /// PROMPT is trimmed — the stored reply keeps its whitespace.)
 pub fn continuationPrefill(messages: []const Message, continue_final: bool) ?[]const u8 {
+    const content = exactContinuationPrefill(messages, continue_final) orelse return null;
+    const trimmed = std.mem.trimEnd(u8, content, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
+pub fn exactContinuationPrefill(messages: []const Message, continue_final: bool) ?[]const u8 {
     if (!continue_final or messages.len == 0) return null;
     const last = messages[messages.len - 1];
     if (!std.mem.eql(u8, last.role, "assistant")) return null;
     // A reply that ended in a tool call has no prose to resume — splicing a
     // continuation onto it would re-run the parse chain over half a call.
     if (last.tool_calls != null) return null;
-    const trimmed = std.mem.trimEnd(u8, last.content, " \t\r\n");
-    return if (trimmed.len > 0) trimmed else null;
+    return if (last.content.len > 0) last.content else null;
 }

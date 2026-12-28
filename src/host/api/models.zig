@@ -776,10 +776,14 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
 /// `scheduler.ensureLoaded` against the body's `model` field, so the load
 /// has actually happened by the time we get here). Returns the single
 /// loaded entry with resident bytes + state so clients can confirm.
+pub fn guardedModelId(id: []const u8) bool {
+    return id.len != 0 and !std.mem.eql(u8, id, "mlx-serve") and lan_mod.splitRemoteId(id) == null;
+}
+
 /// Plan 05 Phase E: explicit cold-load. Strict on unknown ids (404 — the
 /// caller asked for a specific id, not "anything"). Routes through
 /// scheduler.ensureLoaded so eviction/back-pressure kicks in.
-pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, request_body: []const u8) !void {
+pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, request_body: []const u8, guarded: bool) !void {
     const scheduler = http_server.launch().global_scheduler orelse {
         try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Scheduler not ready", 503);
         return;
@@ -813,7 +817,11 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
             }
         }
     } else |_| {
+        if (guarded) return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Guarded model operations require JSON", 400);
         requested_id = parseModelFromBody(request_body) orelse "";
+    }
+    if (guarded and (!guardedModelId(requested_id) or make_default)) {
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Guarded load requires an explicit local encoder and preserves the default", 400);
     }
     // A LAN-discovered remote id: nothing to load here — the peer loads on
     // demand when the first proxied request arrives. Answer 200 with the
@@ -841,7 +849,8 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
             try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Registry not ready", 503);
             return;
         };
-        requested_id = registry.registerByPath(stream.io, requested_id, null) catch |err| switch (err) {
+        const requested_path = requested_id;
+        requested_id = registry.registerByPath(stream.io, requested_path, null) catch |err| switch (err) {
             error.ModelDirNotFound, error.InvalidModelPath => {
                 try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No loadable model directory at that path", 404);
                 return;
@@ -860,11 +869,17 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
             },
             else => return err,
         };
+        if (guarded) {
+            const entry = registry.peekByPath(requested_path);
+            if (entry == null or !std.mem.eql(u8, entry.?.id, requested_id)) {
+                return sendErrorResponse(allocator, stream, "409 Conflict", "model_path_conflict", "Registered model id belongs to a different path", 409);
+            }
+        }
     } else if (http_server.global_registry) |r| switch (resolveRequestModelId(r, &request_model.g_model_aliases, requested_id, "/v1/load-model")) {
         .id => |id| requested_id = id,
         else => {},
     };
-    const lm = scheduler.ensureLoaded(requested_id) catch |err| {
+    const lm = scheduler.ensureLoadedWithPolicy(requested_id, guarded) catch |err| {
         try sendEnsureLoadedError(allocator, stream, scheduler, requested_id, err);
         return;
     };
@@ -935,7 +950,7 @@ fn parseUnloadIfIdle(obj: std.json.ObjectMap) error{InvalidIfIdle}!bool {
 /// `POST /v1/unload-model` `{"model": id}`. Frees the model's resident GPU
 /// state (the stub stays registered so it can reload). Idempotent. Returns a
 /// small status payload confirming the model is unloaded.
-pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, request_body: []const u8) !void {
+pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, request_body: []const u8, guarded: bool) !void {
     const scheduler = http_server.launch().global_scheduler orelse {
         try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Scheduler not ready", 503);
         return;
@@ -970,11 +985,18 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
             if (m == .string) requested_id = m.string;
         }
     }
+    if (guarded and if_idle) {
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Guarded unload cannot be combined with if_idle", 400);
+    }
+    if (guarded and !guardedModelId(requested_id)) {
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Guarded unload requires an explicit local encoder and preserves the default", 400);
+    }
     if (std.mem.startsWith(u8, requested_id, "/")) {
         var trimmed = requested_id;
         while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') trimmed = trimmed[0 .. trimmed.len - 1];
         // A discovered entry is keyed `org/name`, so the path is the only exact handle.
         const by_path = if (http_server.global_registry) |r| r.peekByPath(trimmed) else null;
+        if (guarded and by_path == null) return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No model is registered at that path", 404);
         requested_id = if (by_path) |e| e.id else std.fs.path.basename(trimmed);
     } else if (http_server.global_registry) |r| switch (resolveRequestModelId(r, &request_model.g_model_aliases, requested_id, "/v1/unload-model")) {
         .id => |id| requested_id = id,
@@ -993,12 +1015,13 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
     const unload_res = if (if_idle)
         scheduler.unloadModelOnlyIfIdle(requested_id)
     else
-        scheduler.unloadModel(requested_id);
+        scheduler.unloadModelWithPolicy(requested_id, guarded);
     unload_res catch |err| switch (err) {
         error.ModelBusy => {
             try sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "Model is currently serving a request", 409);
             return;
         },
+        error.ModelAdmissionRefused => return sendEnsureLoadedError(allocator, stream, scheduler, requested_id, err),
         error.UnknownModelId => {
             try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
             return;

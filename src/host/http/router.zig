@@ -1,5 +1,6 @@
 //! ROUTE_PATHS, routeExists, request size limits; handleConnection (route dispatch); isStatusRoute, isTextGenRoute
 
+const request_phase = @import("../../sdk/util/request_phase_trace.zig");
 const request_options = @import("../api/request_options.zig");
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -49,7 +50,7 @@ const handleStatusPage = @import("../api/props.zig").handleStatusPage;
 const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
 const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
-const handleChatCompletions = chat_completions_api.handleChatCompletions;
+const handleChatRequest = chat_completions_api.handleChatRequest;
 pub const chat_completions_api = @import("../api/chat_completions.zig");
 pub const completions_api = @import("../api/completions.zig");
 pub const anthropic_api = @import("../api/anthropic.zig");
@@ -129,6 +130,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/cache/export",
     "/v1/cache/import",
     "/v1/chat/completions",
+    "/v1/chat/token-count",
     "/v1/completions",
     "/v1/decisions",
     "/v1/systemone",
@@ -283,6 +285,9 @@ pub fn handleConnection(
     // Strip query string for route matching (e.g. /v1/messages?beta=true -> /v1/messages)
     const path = if (std.mem.indexOf(u8, raw_path, "?")) |qpos| raw_path[0..qpos] else raw_path;
     const request_body = if (total_read > header_end_pos) request[header_end_pos..total_read] else "";
+    stream.phase_trace = request_phase.Trace.begin(stream.io, request_phase.enabled(), request_body, .http).withSurface(request_phase.surfaceFor(path));
+    stream.phase_trace.emit(stream.io, .request_received, 0, 0);
+    stream.disconnect_traced = false;
     // Needed before model resolution, not just at the handler: `/v1/images/edits`
     // carries its model in a multipart FIELD, which only the content-type's
     // boundary lets us find (`parseModelFromRequest`).
@@ -338,16 +343,31 @@ pub fn handleConnection(
         }
     }
 
+    const resident_header = findHeaderValue(request[0..header_end_pos], "x-mlx-resident-only");
+    const token_count = std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/token-count");
+    const resident_only = resident_header != null or token_count;
+
     // ── LAN sharing gate. With sharing ON and no --api-key set, a non-loopback
     //    client gets exactly the shared inference surface: allowlisted routes
     //    (lan.routeClass) on shared models only. With a key set, unauthorized
     //    non-loopback requests already died above and key-holders keep full
     //    access — so this gate only exists in keyless mode.
     if (!cache_internal and lanGateApplies(stream)) {
+        // The sharing gate resolves ordinary aliases and fallback. This opt-in
+        // uses exact IDs and must not inherit that different authorization result.
+        if (resident_only) {
+            return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Resident-only chat is unavailable through keyless LAN sharing", 403);
+        }
         if (lanShareDenial(http_server.g_lan.?, registry, method, path, request_body, request_content_type, isTunneledRequest(request[0..header_end_pos]))) |denial| {
             log.debug("{s} {s} -> 403 (lan: {s})\n", .{ method, path, denial });
             try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", denial, 403);
             return;
+        }
+    }
+
+    if (resident_header) |value| {
+        if (!std.mem.eql(u8, value, "true") or !std.mem.eql(u8, method, "POST") or !(isRoute(path, "/v1/chat/completions") or token_count)) {
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "X-MLX-Resident-Only: true is supported on POST chat and chat token-count endpoints", 400);
         }
     }
 
@@ -448,12 +468,22 @@ pub fn handleConnection(
         try handleResponsesCompact(allocator, stream, body);
         return;
     }
+    const guard = findHeaderValue(request[0..header_end_pos], "x-mlx-no-eviction");
+    const guarded = guard != null;
+    if (guard) |value| {
+        const supported = std.mem.eql(u8, method, "POST") and
+            (isRoute(path, "/v1/load-model") or isRoute(path, "/v1/unload-model") or isRoute(path, "/v1/embeddings") or
+                isRoute(path, "/api/embed") or isRoute(path, "/api/embeddings"));
+        if (!supported or !std.mem.eql(u8, value, "true")) {
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "X-MLX-No-Eviction: true is supported on model load, embeddings, and model unload", 400);
+        }
+    }
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/load-model")) {
         // Phase E: explicit cold-load. Keep strict semantics — unknown ids
         // get a 404 here even though the main dispatch path below falls
         // back to default for SDK compatibility.
         log.debug("POST /v1/load-model -> 200\n", .{});
-        try handleLoadModelStrict(allocator, stream, request_body);
+        try handleLoadModelStrict(allocator, stream, request_body, guarded);
         return;
     }
     // Any method: a status route never reaches `ensureLoaded`, whatever its body names.
@@ -470,7 +500,7 @@ pub fn handleConnection(
         // Free a model's resident GPU state (the app's load→generate→unload
         // default). The stub stays registered so it can reload. Idempotent.
         log.debug("POST /v1/unload-model -> 200\n", .{});
-        try handleUnloadModelStrict(allocator, stream, request_body);
+        try handleUnloadModelStrict(allocator, stream, request_body, guarded);
         return;
     }
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/providers/reload")) {
@@ -543,11 +573,23 @@ pub fn handleConnection(
     var model_id_buf: [512]u8 = undefined;
     var query_model_buf: [512]u8 = undefined;
     // The proxies splice over the value as written, so they also get the raw slice.
-    const body_model = if (isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
-    var requested_model_id = lan_mod.unescapeJsonSlashes(
+    const body_model = if (resident_only or isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
+    const resident_request = if (resident_only)
+        std.json.parseFromSlice(struct { model: []const u8 }, allocator, request_body, .{ .ignore_unknown_fields = true }) catch
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Resident-only chat requires an explicit default model id", 400)
+    else
+        null;
+    defer if (resident_request) |parsed| parsed.deinit();
+    var requested_model_id = if (resident_request) |parsed| parsed.value.model else lan_mod.unescapeJsonSlashes(
         &model_id_buf,
         body_model orelse queryModel(&query_model_buf, raw_path) orelse "",
     );
+    if (resident_only and requested_model_id.len == 0) {
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Resident-only chat requires an explicit default model id", 400);
+    }
+    if (guarded and !@import("../api/models.zig").guardedModelId(requested_model_id)) {
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Guarded embeddings require an explicit local encoder", 400);
+    }
     // ── LAN-discovered remote model (`<id>@<peer>`) → proxy the request to
     //    its host byte-for-byte, model field rewritten to the bare id.
     //    Any DIRECT client may initiate the hop (loopback app, the
@@ -563,14 +605,14 @@ pub fn handleConnection(
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cache transfer cannot target a remote proxied model", 400);
         return;
     }
-    if (!cache_internal) if (http_server.g_providers) |prov| if (lan_mod.splitRemoteId(requested_model_id)) |rid| if (prov.isProvider(rid.peer) and
+    if (!cache_internal and !resident_only and !guarded) if (http_server.g_providers) |prov| if (lan_mod.splitRemoteId(requested_model_id)) |rid| if (prov.isProvider(rid.peer) and
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
         try handleProviderProxy(allocator, stream, prov, path, request_body, body_model, requested_model_id);
         return;
     };
-    if (!cache_internal and http_server.g_lan != null and lan_mod.splitRemoteId(requested_model_id) != null and
+    if (!cache_internal and !resident_only and !guarded and http_server.g_lan != null and lan_mod.splitRemoteId(requested_model_id) != null and
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
@@ -586,15 +628,15 @@ pub fn handleConnection(
     };
     // A `+glp` id names its base model, steered; every submit surface reads the flag off the conn.
     stream.glp = false;
-    if (request_model.glpBase(requested_model_id, path)) |base| {
+    if (!resident_only and !guarded) if (request_model.glpBase(requested_model_id, path)) |base| {
         requested_model_id = base;
         stream.glp = true;
-    }
+    };
     // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
     // entry): every submit surface reads it off the conn.
-    stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
+    stream.adapter_id = if (resident_only or guarded) 0 else request_model.adapterIdFor(registry, requested_model_id, path);
     stream.fallback_from = null;
-    switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
+    if (!resident_only) switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
             try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No model is registered at that path; load it first with POST /v1/load-model", 404);
@@ -603,6 +645,7 @@ pub fn handleConnection(
         // Unknown name — fall back to the default model rather than 404, so
         // off-the-shelf SDK clients keep working, unless the operator opted out.
         .unknown_name => {
+            if (guarded) return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown encoder id", 404);
             if (http_server.g_strict_model_ids and routeExists(path)) {
                 try sendUnknownModel(allocator, stream, path);
                 return;
@@ -611,7 +654,7 @@ pub fn handleConnection(
             if (requested_model_id.len > 0) stream.fallback_from = requested_model_id;
             requested_model_id = "";
         },
-    }
+    };
     if (stream.glp and !glpServed(registry, stream.io, requested_model_id)) {
         try sendBadRequest(allocator, stream, path, "No GLP vector for this model: enable one in its Model Settings (GET /v1/models lists the +glp variants)");
         return;
@@ -621,7 +664,7 @@ pub fn handleConnection(
     // to earn its 400. The post-load `text_gen_reject` below stays the
     // authoritative crash barrier (this peek can't see `--model` primaries
     // with no arch hint until they're resident).
-    if (requested_model_id.len > 0 and (isTextGenRoute(method, path) or cache_internal)) {
+    if (!resident_only and requested_model_id.len > 0 and (isTextGenRoute(method, path) or cache_internal)) {
         // Entry and snapshot under ONE hold — plain `peek` unlocks before it
         // returns. `arch_hint` outlives the unlock: entry-owned, freed in
         // `deinit`.
@@ -663,7 +706,7 @@ pub fn handleConnection(
     }
     // A body its handler can only refuse must not load a model to earn that 400 (a client's probe
     // reloaded the 70 GB default its user had just unloaded). Parsed only when a load would follow.
-    if (text_gen and !isResident(registry, stream.io, requested_model_id)) {
+    if (text_gen and !resident_only and !guarded and !isResident(registry, stream.io, requested_model_id)) {
         if (bodyRejectReason(allocator, path, request_body)) |reason| {
             log.warn("{s} {s} -> 400 ({s}, no model loaded)\n", .{ method, path, reason });
             if (isRoute(path, "/v1/messages")) {
@@ -674,7 +717,16 @@ pub fn handleConnection(
             return;
         }
     }
-    const lm = scheduler.ensureLoaded(requested_model_id) catch |err| {
+    const acquired = if (resident_only)
+        if (mlx.gpuContextLost()) error.GpuContextLost else registry.borrowResidentDefault(requested_model_id)
+    else if (guarded)
+        registry.borrowGuardedEncoder(requested_model_id)
+    else
+        scheduler.ensureLoaded(requested_model_id);
+    const lm = acquired catch |err| {
+        if (err == error.NotResidentDefault) {
+            return sendErrorResponse(allocator, stream, "409 Conflict", "model_not_default", "Requested model is not the current default", 409);
+        }
         // Headless gen-only boot (media models resident, no default chat
         // model): /props keeps answering with the live memory counters —
         // the app's tray polls it, and a 503 here read as "0 MB".
@@ -713,14 +765,14 @@ pub fn handleConnection(
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
         log.debug("GET  /props -> 200\n", .{});
         try handleProps(allocator, stream, lm);
-    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions")) {
+    } else if (std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/chat/completions") or isRoute(path, "/v1/chat/token-count"))) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;
         }
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
-        try handleChatCompletions(allocator, stream, body, lm, false);
+        try handleChatRequest(allocator, stream, body, lm, token_count, false);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/cache/export")) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -873,9 +925,9 @@ fn isStatusRoute(method: []const u8, path: []const u8) bool {
 fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     if (std.mem.eql(u8, method, "POST")) {
         const routes = [_][]const u8{
-            "/v1/chat/completions", "/v1/completions", "/v1/messages",
-            "/v1/responses",        "/api/chat",       "/api/generate",
-            "/v1/audio/transcriptions",
+            "/v1/chat/completions",     "/v1/completions",      "/v1/messages",
+            "/v1/responses",            "/api/chat",            "/api/generate",
+            "/v1/audio/transcriptions", "/v1/chat/token-count",
         };
         for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
         return false;
@@ -1134,6 +1186,211 @@ test "the 413 names both counts it compared" {
     const msg = payloadTooLargeMessage(&buf, 97 * 1024 * 1024 + 1, 64 * 1024 * 1024);
     try std.testing.expect(std.mem.indexOf(u8, msg, "98 MB") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "64 MB") != null);
+}
+
+const ResidentChatFixture = struct {
+    fn request(method: []const u8, path: []const u8, headers: []const u8, body: []const u8, status: []const u8, detail: []const u8) !void {
+        const t = std.testing;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var fds: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(1, 1, 0, &fds));
+        const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        const client: std.Io.net.Stream = .{ .socket = .{ .handle = fds[1], .address = address } };
+        defer client.close(io);
+        const server: std.Io.net.Stream = .{ .socket = .{ .handle = fds[0], .address = address } };
+        {
+            defer server.close(io);
+            var buf: [768]u8 = undefined;
+            const wire = try std.fmt.bufPrint(&buf, "{s} {s} HTTP/1.1\r\nContent-Type: application/json\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{
+                method, path, headers, body.len, body,
+            });
+            var writer = client.writer(io, &.{});
+            try writer.interface.writeAll(wire);
+            var conn: Conn = undefined;
+            conn.init(server, io);
+            try handleConnection(t.allocator, &conn);
+        }
+        var read_buf: [1024]u8 = undefined;
+        var reader = client.reader(io, &read_buf);
+        const response = try reader.interface.allocRemaining(t.allocator, .limited(4096));
+        defer t.allocator.free(response);
+        try t.expectStringStartsWith(response, status);
+        try t.expect(std.mem.indexOf(u8, response, detail) != null);
+    }
+};
+
+test "resident-only chat header refuses non-chat methods before early dispatch" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(t.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const saved = http_server.global_registry;
+    http_server.global_registry = reg;
+    defer http_server.global_registry = saved;
+    try ResidentChatFixture.request("OPTIONS", "/v1/chat/completions", "X-MLX-Resident-Only: true\r\n", "", "HTTP/1.1 400", "X-MLX-Resident-Only");
+    try ResidentChatFixture.request("OPTIONS", "/v1/chat/completions", "", "", "HTTP/1.1 204", "No Content");
+}
+
+test "resident-only chat requires an explicit ready default without fallback" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Scheduler = @import("../gpu_thread/scheduler.zig").Scheduler;
+    const reg = try ModelRegistry.init(t.allocator, io, null, 2, 100, null);
+    defer reg.deinit();
+    const chat = try reg.registerStub("org/chat", "org/chat", 50);
+    _ = try reg.registerStub("another-chat", "another-chat", 20);
+    try reg.setDefault(chat.id);
+
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = io;
+    const saved_registry = http_server.global_registry;
+    const saved_scheduler = http_server.launch().global_scheduler;
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    defer {
+        http_server.global_registry = saved_registry;
+        http_server.launch().global_scheduler = saved_scheduler;
+    }
+
+    const path = "/v1/chat/completions";
+    const header = "X-MLX-Resident-Only: true\r\n";
+    try ResidentChatFixture.request("POST", path, header, "{\"metadata\":{\"model\":\"org/chat\"}}", "HTTP/1.1 400", "explicit default model id");
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"org/chat\",\"model\":\"another-chat\"}", "HTTP/1.1 400", "explicit default model id");
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"mlx-serve\"}", "HTTP/1.1 404", "model_not_found");
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"another-chat\"}", "HTTP/1.1 409", "model_not_default");
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"org\\/chat\"}", "HTTP/1.1 503", "model_not_loaded");
+    try t.expect(chat.state == .unloaded);
+
+    // The ready stub can be borrowed and reach the normal media/type check,
+    // which safely refuses it before any inference because it has no engine.
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markReadyLocked(chat, 50);
+    }
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"org\\/chat\"}", "HTTP/1.1 400", "no language model resident");
+    try t.expectEqual(@as(u32, 0), chat.refcount.load(.acquire));
+}
+
+test "no-eviction embedding dispatch borrows only the selected resident encoder and unloads it exactly" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Scheduler = @import("../gpu_thread/scheduler.zig").Scheduler;
+    const reg = try ModelRegistry.init(t.allocator, io, null, 3, 100, null);
+    defer reg.deinit();
+    const chat = try reg.registerStub("chat", "chat", 50);
+    const encoder = try reg.registerStub("encoder-a", "encoder-a", 30);
+    _ = try reg.registerStub("encoder-b", "encoder-b", 20);
+    try reg.setDefault(chat.id);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markReadyLocked(chat, 50);
+    }
+
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = io;
+    sch.allocator = t.allocator;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.unload_queue = .empty;
+    sch.shutdown = .init(false);
+    defer sch.unload_queue.deinit(t.allocator);
+    const saved_registry = http_server.global_registry;
+    const saved_scheduler = http_server.launch().global_scheduler;
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    defer {
+        http_server.global_registry = saved_registry;
+        http_server.launch().global_scheduler = saved_scheduler;
+    }
+
+    const Fixture = struct {
+        fn request(io_arg: std.Io, path: []const u8, body: []const u8, reply_prefix: []const u8, detail: []const u8) !void {
+            var fds: [2]std.posix.fd_t = undefined;
+            try t.expectEqual(@as(c_int, 0), std.c.socketpair(1, 1, 0, &fds));
+            const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+            const client: std.Io.net.Stream = .{ .socket = .{ .handle = fds[1], .address = address } };
+            defer client.close(io_arg);
+            const server: std.Io.net.Stream = .{ .socket = .{ .handle = fds[0], .address = address } };
+            {
+                defer server.close(io_arg);
+                var buf: [512]u8 = undefined;
+                const wire = try std.fmt.bufPrint(&buf, "POST {s} HTTP/1.1\r\nX-MLX-No-Eviction: true\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, body.len, body });
+                var writer = client.writer(io_arg, &.{});
+                try writer.interface.writeAll(wire);
+                var conn: Conn = undefined;
+                conn.init(server, io_arg);
+                try handleConnection(t.allocator, &conn);
+            }
+            var read_buf: [1024]u8 = undefined;
+            var reader = client.reader(io_arg, &read_buf);
+            const response = try reader.interface.allocRemaining(t.allocator, .limited(4096));
+            defer t.allocator.free(response);
+            try t.expectStringStartsWith(response, reply_prefix);
+            try t.expect(std.mem.indexOf(u8, response, detail) != null);
+        }
+
+        // Complete the real unload queue's request without an MLX object,
+        // allocator, or inference thread.
+        fn completeUnload(scheduler: *Scheduler) void {
+            const thread_io = scheduler.io;
+            scheduler.queue_mu.lockUncancelable(thread_io);
+            while (scheduler.unload_queue.items.len == 0 and !scheduler.shutdown.load(.acquire)) {
+                scheduler.queue_cond.waitUncancelable(thread_io, &scheduler.queue_mu);
+            }
+            const req = if (scheduler.unload_queue.items.len != 0) scheduler.unload_queue.orderedRemove(0) else null;
+            scheduler.queue_mu.unlock(thread_io);
+            const unload = req orelse return;
+            const registry = scheduler.registry;
+            registry.mutex.lockUncancelable(thread_io);
+            registry.accountEvictedLocked(unload.entry.bytes_resident);
+            unload.entry.bytes_resident = 0;
+            registry.finalizeEvictionLocked(unload.entry);
+            registry.mutex.unlock(thread_io);
+            unload.done_mu.lockUncancelable(thread_io);
+            unload.done = true;
+            unload.done_cond.broadcast(thread_io);
+            unload.done_mu.unlock(thread_io);
+        }
+    };
+
+    const input = "{\"model\":\"encoder-a\",\"input\":\"fictional\"}";
+    try Fixture.request(io, "/v1/embeddings", input, "HTTP/1.1 503", "model_not_loaded");
+    try Fixture.request(io, "/v1/embeddings", "{\"model\":\"unknown\",\"input\":\"fictional\"}", "HTTP/1.1 404", "model_not_found");
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try t.expect(reg.tryBeginGuardedEncoderLocked(encoder, 30, 0));
+        reg.markReadyLocked(encoder, 30);
+    }
+    {
+        var config = @import("../../sdk/config/model.zig").ModelConfig{ .model_type = "qwen3", .pooling_mode = .last_token };
+        encoder.config = &config;
+        defer encoder.config = null;
+        try Fixture.request(io, "/v1/load-model", "{\"model\":\"encoder-a\"}", "HTTP/1.1 200", "encoder-a");
+        try Fixture.request(io, "/v1/load-model", "{\"model\":\"encoder-a\",\"default\":true}", "HTTP/1.1 400", "preserves the default");
+    }
+    // The production embeddings handler sees the fake resident object.
+    // Its absent transformer stops the test before a model operation.
+    try Fixture.request(io, "/v1/embeddings", input, "HTTP/1.1 400", "embeddings are not supported");
+    try Fixture.request(io, "/v1/unload-model", "{\"model\":\"chat\"}", "HTTP/1.1 503", "model_admission_refused");
+    const worker = try std.Thread.spawn(.{}, Fixture.completeUnload, .{&sch});
+    defer {
+        sch.queue_mu.lockUncancelable(io);
+        sch.shutdown.store(true, .release);
+        sch.queue_cond.broadcast(io);
+        sch.queue_mu.unlock(io);
+        worker.join();
+    }
+    try Fixture.request(io, "/v1/unload-model", "{\"model\":\"encoder-a\"}", "HTTP/1.1 200", "\"state\":\"unloaded\"");
+    try Fixture.request(io, "/v1/embeddings", input, "HTTP/1.1 503", "model_not_loaded");
+    try t.expectEqualStrings(chat.id, reg.default_id);
+    try t.expectEqual(@as(u64, 50), reg.current_resident_bytes);
+    try t.expect(reg.guarded_encoder == null);
+    try t.expectEqual(@as(@TypeOf(chat.state), .ready), chat.state);
 }
 
 test "a <id>@<provider> or <id>@<peer> body that asks for ablation is refused before any proxy sees it" {

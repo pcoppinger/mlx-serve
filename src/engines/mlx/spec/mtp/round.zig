@@ -1,4 +1,7 @@
 //! The MTP round: begin, chain, verify, group accept.
+const rp_mod = @import("../../../../sdk/grammar/protocol.zig");
+const applyGrammarMask = @import("../../sampling/sampler.zig").applyGrammarMask;
+const mtpSerialOneToken = @import("serial.zig").mtpSerialOneToken;
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const std = @import("std");
 const MtpAdaptive = @import("adaptive.zig").MtpAdaptive;
@@ -170,6 +173,16 @@ pub const MtpRoundOpen = struct {
 pub const MtpRoundBegin = union(enum) { done: ?DrafterStepResult, verify: MtpRoundState, open: MtpRoundOpen };
 
 pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    if (self.sampling.constraint) |c| {
+        if (self.done) return null;
+        if (!c.reasoningMtpTokenSafe(self.next_token_id, self.eos_token_ids) or
+            self.spec_disabled_runtime or self.mtp_serial_left > 0 or self.mtp_serial_exit != .none)
+        {
+            try self.leaveReasoningMtp(allocator);
+            const token = try self.nextConstrainedToken(allocator) orelse return null;
+            return try mtpSerialOneToken(allocator, token);
+        }
+    }
     var st = switch (try self.mtpRoundBegin(allocator)) {
         .done => |r| return r,
         .verify => |v| v,
@@ -178,6 +191,72 @@ pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     defer st.deinit(allocator);
     try self.mtpRoundVerify(&st);
     return self.mtpRoundFinish(allocator, &st);
+}
+
+/// One-way handoff: cache contains emitted tokens, never the selected boundary token.
+pub fn leaveReasoningMtp(self: *Generator, allocator: std.mem.Allocator) !void {
+    if (self.mtp_head_released) return;
+    try self.mtpDetachHead(allocator, false);
+    if (self.mtp_hist_stash) |*stash| stash.deinit();
+    self.mtp_hist_stash = null;
+    self.mtp_head_released = true;
+    self.spec_disabled_runtime = true;
+    log.info("[mtp] reasoning acceleration released; constrained serial decode\n", .{});
+}
+
+pub fn observeReasoningMtp(self: *Generator, tokens: []const u32) void {
+    const c = self.sampling.constraint orelse return;
+    for (tokens) |token| {
+        std.debug.assert(c.reasoningMtpTokenSafe(token, self.eos_token_ids));
+        _ = rp_mod.observeProtocolToken(c.proto.?, &c.pstate, token, c.token_bytes.bytes[token]);
+    }
+}
+
+pub fn reasoningBatchReady(self: *const Generator) bool {
+    const c = self.sampling.constraint orelse return false;
+    return !self.done and self.logprobs_n == 0 and self.constraint_token_selected and
+        self.has_pending_logits and !self.has_pending_token and
+        (self.mtp == null or self.mtp_head_released) and
+        c.reasoningMtpTokenSafe(self.next_token_id, self.eos_token_ids);
+}
+
+/// Prepare only unforwarded reasoning tokens; JSON/partial markers remain serial.
+pub fn prepareReasoningToken(self: *Generator, allocator: std.mem.Allocator, company: bool) !void {
+    const c = self.sampling.constraint orelse return;
+    if (company and self.mtp != null) try self.leaveReasoningMtp(allocator);
+    if (self.done or self.logprobs_n != 0 or self.constraint_token_selected or
+        !self.has_pending_logits or self.has_pending_token or !c.reasoningMtpEligible()) return;
+    if (self.mtp != null and !self.mtp_head_released) return;
+    var masked: mlx.mlx_array = .{ .ctx = null };
+    defer if (masked.ctx != null) {
+        _ = mlx.mlx_array_free(masked);
+    };
+    if (try rp_mod.applyReasoningMask(c.proto.?, &c.pstate, c.grammar, c.token_bytes, c.mask_buf) > 0)
+        try applyGrammarMask(allocator, &masked, self.pending_logits, c.mask_buf, self.xfm.s);
+    const lazy = self.sampleLazy(if (masked.ctx != null) masked else self.pending_logits);
+    defer _ = mlx.mlx_array_free(lazy);
+    try mlx.check(mlx.mlx_array_eval(lazy));
+    var value: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&value, lazy));
+    self.next_token_id = @intCast(value);
+    self.constraint_token_selected = true;
+}
+
+/// Called after the batched trunk forward, before the next token is sampled.
+pub fn reasoningBatchRow(self: *Generator, allocator: std.mem.Allocator, raw: mlx.mlx_array) !mlx.mlx_array {
+    if (!self.reasoningBatchReady()) return error.InvalidProtocolTransition;
+    self.observeReasoningMtp(&.{self.next_token_id});
+    if (self.has_pending_logits) _ = mlx.mlx_array_free(self.pending_logits);
+    self.pending_logits = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&self.pending_logits, raw));
+    self.has_pending_logits = true;
+    const c = self.sampling.constraint.?;
+    var row = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(row);
+    if (try rp_mod.applyReasoningMask(c.proto.?, &c.pstate, c.grammar, c.token_bytes, c.mask_buf) > 0) {
+        try applyGrammarMask(allocator, &row, raw, c.mask_buf, self.xfm.s);
+    } else try mlx.check(mlx.mlx_array_set(&row, raw));
+    return row;
 }
 
 /// Phases 0–2: serial-block dispatch, the draft chain, rollback anchors, the verify input.
@@ -189,7 +268,9 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
     if (group_planner.enabled() and self.mtp_planner_owned and self.mtp_hidden_stale) return error.MtpHiddenStale;
     // Release-enforced guard (issue #97): the MTP path cannot honor a
     // grammar constraint or logprobs (compiled-out asserts before).
-    if (specDecodeUnsupported(self.sampling, self.logprobs_n)) return error.SpecDecodeUnsupported;
+    if (self.logprobs_n != 0 or (self.sampling.constraint != null and
+        !self.sampling.constraint.?.reasoningMtpTokenSafe(self.next_token_id, self.eos_token_ids)))
+        return error.SpecDecodeUnsupported;
 
     // `--max-mtp-ctx`, checked at the top of the round against prompt + generated. Sticky
     // (context only grows), routed through the same `spec_disabled_runtime` fallback.
@@ -242,6 +323,11 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
 
     // Serial block: the runtime-disabled fallback, the bounded probe, or the ramp back.
     if (self.spec_disabled_runtime or self.mtp_serial_left > 0 or self.mtp_serial_exit != .none) {
+        if (self.sampling.constraint != null) {
+            try self.leaveReasoningMtp(allocator);
+            const token = try self.nextConstrainedToken(allocator) orelse return .{ .done = null };
+            return .{ .done = try mtpSerialOneToken(allocator, token) };
+        }
         try self.mtpDetachHead(allocator, self.mtpSerialMayResume());
         self.mtpMaybeReleaseModuleHead();
         return .{ .done = try self.mtpSerialTick(allocator) };
@@ -307,6 +393,13 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
         break :blk pd;
     } else blk: {
         const plan_now = self.mtpRoundPlan();
+        if (self.sampling.constraint != null and
+            (self.spec_disabled_runtime or self.mtp_serial_left > 0 or self.mtp_serial_exit != .none))
+        {
+            try self.leaveReasoningMtp(allocator);
+            const token = try self.nextConstrainedToken(allocator) orelse return .{ .done = null };
+            return .{ .done = try mtpSerialOneToken(allocator, token) };
+        }
         if (try self.mtpLookupChain(allocator, plan_now, self.next_token_id)) |lc| break :blk lc;
         var c = try self.mtpChainInit(allocator, plan_now, self.next_token_id);
         errdefer c.deinit(allocator);

@@ -18,6 +18,7 @@ pub const Known = error{
     LoadFailed,
     NoDefaultModel,
     NotEnoughMemory,
+    ModelAdmissionRefused,
     NotLoaded,
     OutOfMemory,
     PrefillDoesNotFit,

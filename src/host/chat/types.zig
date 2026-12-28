@@ -170,6 +170,8 @@ pub const ChatConfig = struct {
     image_placeholder: ?[]const u8 = null,
     /// `ModelConfig.mediaPlaceholderIds`: only an attached item renders one, so in any turn's text they are text.
     media_ids: [3]u32 = @splat(0),
+    /// JSON continuation must preserve whitespace inside a partial string.
+    exact_continuation: bool = false,
 
     pub fn deinit(self: *ChatConfig) void {
         self.allocator.free(self.chat_template);

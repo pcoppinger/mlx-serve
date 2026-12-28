@@ -601,6 +601,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
             return err;
         };
         self.in_flight += 1;
+        slot.phase_trace.emit(self.io, .slot_admitted, slot.full_prompt.len, 0);
         // A parked inference thread re-reads `holdsSleepWhileParked`.
         self.queue_cond.broadcast(self.io);
         return slot;
@@ -612,6 +613,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
         return err;
     };
     self.in_flight += 1;
+    slot.phase_trace.emit(self.io, .slot_admitted, slot.full_prompt.len, 0);
     self.queue_cond.broadcast(self.io);
     return slot;
 }
@@ -695,6 +697,8 @@ fn unlistLocked(self: *Scheduler, slot: *Slot) void {
 /// So we remove the slot from any active list (so the inference thread
 /// stops touching it) and queue it for cleanup on the inference thread.
 pub fn complete(self: *Scheduler, slot: *Slot) void {
+    const trace = slot.phase_trace;
+    trace.emit(self.io, .completion_requested, 0, 0);
     // Mark cancelled so any in-flight tick filters this slot out of its
     // active list before we remove it from `decoding`. Idempotent.
     slot.cancelled.store(true, .release);
@@ -711,13 +715,17 @@ pub fn complete(self: *Scheduler, slot: *Slot) void {
     // can put a held slot back in `pending` before it lets go, so unlist again each time: a pass
     // takes a slot from a list under `queue_mu`, so unlisted with `in_pass` at 0 means no one has it.
     while (slot.in_pass.load(.acquire) != 0) {
+        trace.emit(self.io, .pass_drain_started, 0, 0);
         self.queue_mu.unlock(self.io);
         while (slot.in_pass.load(.acquire) != 0) std.Io.sleep(self.io, .fromMilliseconds(1), .real) catch {};
+        trace.emit(self.io, .pass_drain_finished, 0, 0);
         self.queue_mu.lockUncancelable(self.io);
         unlistLocked(self, slot);
     }
 
+    var queued = true;
     self.cleanup_queue.append(self.allocator, slot) catch {
+        queued = false;
         // OOM on the cleanup list — fall back to inline deinit. This
         // races on mlx but is strictly better than the leak; the slot
         // is no longer referenced from pending/decoding above.
@@ -725,6 +733,7 @@ pub fn complete(self: *Scheduler, slot: *Slot) void {
         slot.deinit();
         self.queue_mu.lockUncancelable(self.io);
     };
+    if (queued) trace.emit(self.io, .cleanup_queued, 0, 0);
     if (self.in_flight > 0) self.in_flight -= 1;
     self.queue_cond.broadcast(self.io); // wake inference thread to drain
     self.submit_cond.broadcast(self.io); // wake any blocked submitter
@@ -809,12 +818,14 @@ pub fn mediaPeakFor(self: *Scheduler, entry: *LoadedModel) u64 {
 ///   error.Shutdown          — scheduler is shutting down.
 /// A load refused for memory unloads one idle model, least recently used first, and tries again:
 /// a plugin sizes its own caches from what is free, so the registry gate cannot see it coming.
-pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
+pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8, no_eviction: bool) !*LoadedModel {
+    // Never enter the unload-and-retry path for a guarded side-load.
+    if (no_eviction) return ensureLoadedOnce(self, id_or_empty, true);
     const Retry = struct {
         sch: *Scheduler,
         id: []const u8,
         fn load(r: @This()) !*LoadedModel {
-            return ensureLoadedOnce(r.sch, r.id);
+            return ensureLoadedOnce(r.sch, r.id, false);
         }
         fn unloadOne(r: @This()) bool {
             const keep = (r.sch.registry.resolveEntry(r.id) catch return false).id;
@@ -836,12 +847,12 @@ fn loadAfterUnloadingIdle(comptime T: type, ctx: anytype, load: fn (@TypeOf(ctx)
     }
 }
 
-fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
+fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, no_eviction: bool) !*LoadedModel {
     // A lost GPU context fails every MLX call: nothing is loaded or served until a restart.
     if (mlx.gpuContextLost()) return error.GpuContextLost;
     // Fast path: ready entries. registry.ensureLoaded handles waiting
     // out .loading / .evicting transitions by other callers.
-    const fast_result = self.registry.ensureLoaded(id_or_empty);
+    const fast_result = if (no_eviction) self.registry.borrowGuardedEncoder(id_or_empty) else self.registry.ensureLoaded(id_or_empty);
     if (fast_result) |lm| return lm else |err| switch (err) {
         error.NotLoaded => {}, // fall through to slow path
         else => return err,
@@ -862,7 +873,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     defer settings.deinit(self.allocator);
     const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufEngine()) catch |err| {
         self.registry.mutex.lockUncancelable(self.io);
-        self.registry.markErrorLocked(entry, @errorName(err));
+        if (self.registry.guarded_encoder != entry) self.registry.markErrorLocked(entry, @errorName(err));
         self.registry.mutex.unlock(self.io);
         return error.LoadFailed;
     };
@@ -893,6 +904,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const media_peak = mediaPeakFor(self, entry);
     const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
     const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
+    if (no_eviction and (!mlx_text or !owned.config.hasEmbeddingCapability())) return error.ModelAdmissionRefused;
     const validated_model_bytes: ?u64 = if (mlx_text)
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);
@@ -923,6 +935,10 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         wait_loop: while (true) {
             switch (entry.state) {
                 .ready => {
+                    if (no_eviction and self.registry.guarded_encoder != entry) {
+                        self.registry.mutex.unlock(self.io);
+                        return error.ModelAdmissionRefused;
+                    }
                     _ = entry.refcount.fetchAdd(1, .acq_rel);
                     self.registry.mutex.unlock(self.io);
                     return entry;
@@ -940,64 +956,74 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
             }
         }
 
-        // Claim the slot.
-        std.debug.assert(self.registry.tryBeginLoadLocked(entry));
-        // From the claim: while victims unload or the queue waits, not the last load's numbers.
-        entry.load_progress.start(io_util.nowMsMonotonic(self.io));
-        _ = entry.refcount.fetchAdd(1, .acq_rel);
-        pinned = true;
-
         // Estimate post-load bytes (see `gateEstimateBytes` for why a media
         // entry cannot be billed by its directory's size).
         const estimated: u64 = gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
             pleTableBill(self.io, owned.config, gate_model_bytes orelse 0);
 
-        // Reserve this load's estimate BEFORE planning eviction, so a
-        // concurrent loader sees the pending allocation in its own gate.
-        // Without this, two loads can both read a stale resident total
-        // (one's bytes not yet committed at markReady), both skip eviction,
-        // and oversubscribe GPU memory → Metal OOM → process crash.
-        self.registry.reserveLoadLocked(entry, estimated);
+        if (no_eviction) {
+            if ((validated_model_bytes orelse 0) == 0 or
+                !self.registry.tryBeginGuardedEncoderLocked(entry, estimated, mlxActiveBytes()))
+            {
+                self.registry.mutex.unlock(self.io);
+                return error.ModelAdmissionRefused;
+            }
+        } else {
+            std.debug.assert(self.registry.tryBeginLoadLocked(entry));
+        }
+        // From the claim: while victims unload or the queue waits, not the last load's numbers.
+        entry.load_progress.start(io_util.nowMsMonotonic(self.io));
+        _ = entry.refcount.fetchAdd(1, .acq_rel);
+        pinned = true;
 
-        // Evict LRU victims until both caps hold for this reservation
-        // (multi-victim). On failure — every other resident model is pinned
-        // by an in-flight request — roll back and surface a 503 instead of
-        // loading anyway and crashing.
-        const n = self.registry.planEvictionsAfterUnloadsLocked(entry.id, &victims_buf, mlxActiveBytes) orelse {
-            // Name the numbers. A refusal that logs NOTHING sends the user
-            // hunting for a concurrent request that does not exist: on an
-            // idle server the cause is always the static cap (#126), and
-            // the flag that moves it is not otherwise discoverable.
-            const gb = 1024.0 * 1024.0 * 1024.0;
-            if (loadExceedsMemCap(estimated, self.registry.max_resident_mem)) {
-                log.err("Refusing to load {s}: needs ~{d:.2} GB, more than --max-resident-mem {d:.2} GB on its own, so unloading other models cannot help. Raise the cap.\n", .{
+        if (!no_eviction) {
+            // Reserve this load's estimate BEFORE planning eviction, so a
+            // concurrent loader sees the pending allocation in its own gate.
+            // Without this, two loads can both read a stale resident total
+            // (one's bytes not yet committed at markReady), both skip eviction,
+            // and oversubscribe GPU memory → Metal OOM → process crash.
+            self.registry.reserveLoadLocked(entry, estimated);
+
+            // Evict LRU victims until both caps hold for this reservation
+            // (multi-victim). On failure — every other resident model is pinned
+            // by an in-flight request — roll back and surface a 503 instead of
+            // loading anyway and crashing.
+            const n = self.registry.planEvictionsAfterUnloadsLocked(entry.id, &victims_buf, mlxActiveBytes) orelse {
+                // Name the numbers. A refusal that logs NOTHING sends the user
+                // hunting for a concurrent request that does not exist: on an
+                // idle server the cause is always the static cap (#126), and
+                // the flag that moves it is not otherwise discoverable.
+                const gb = 1024.0 * 1024.0 * 1024.0;
+                if (loadExceedsMemCap(estimated, self.registry.max_resident_mem)) {
+                    log.err("Refusing to load {s}: needs ~{d:.2} GB, more than --max-resident-mem {d:.2} GB on its own, so unloading other models cannot help. Raise the cap.\n", .{
+                        entry.id,
+                        @as(f64, @floatFromInt(estimated)) / gb,
+                        @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
+                    });
+                } else if (self.registry.countLoadedLocked() == 0 and self.registry.reserved_bytes == entry.load_estimate) {
+                    log.err("Refusing to load {s}: needs ~{d:.2} GB, and {d:.2} GB of live memory belongs to no model, so no unload can free it. Restart the server.\n", .{
+                        entry.id,
+                        @as(f64, @floatFromInt(estimated)) / gb,
+                        @as(f64, @floatFromInt(mlxActiveBytes())) / gb,
+                    });
+                } else log.err("Refusing to load {s}: needs ~{d:.2} GB with {d:.2} GB resident ({d:.2} GB live, {d:.2} GB reserved by loads in flight, this one included) across {d} model(s), and unloading the idle ones does not fit it under --max-resident-models {d} and --max-resident-mem {d:.2} GB (0 = off). Unload a model or raise a cap.\n", .{
                     entry.id,
                     @as(f64, @floatFromInt(estimated)) / gb,
+                    @as(f64, @floatFromInt(self.registry.current_resident_bytes)) / gb,
+                    @as(f64, @floatFromInt(mlxActiveBytes())) / gb,
+                    @as(f64, @floatFromInt(self.registry.reserved_bytes)) / gb,
+                    self.registry.countLoadedLocked(),
+                    self.registry.max_resident_models,
                     @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
                 });
-            } else if (self.registry.countLoadedLocked() == 0 and self.registry.reserved_bytes == entry.load_estimate) {
-                log.err("Refusing to load {s}: needs ~{d:.2} GB, and {d:.2} GB of live memory belongs to no model, so no unload can free it. Restart the server.\n", .{
-                    entry.id,
-                    @as(f64, @floatFromInt(estimated)) / gb,
-                    @as(f64, @floatFromInt(mlxActiveBytes())) / gb,
-                });
-            } else log.err("Refusing to load {s}: needs ~{d:.2} GB with {d:.2} GB resident ({d:.2} GB live, {d:.2} GB reserved by loads in flight, this one included) across {d} model(s), and unloading the idle ones does not fit it under --max-resident-models {d} and --max-resident-mem {d:.2} GB (0 = off). Unload a model or raise a cap.\n", .{
-                entry.id,
-                @as(f64, @floatFromInt(estimated)) / gb,
-                @as(f64, @floatFromInt(self.registry.current_resident_bytes)) / gb,
-                @as(f64, @floatFromInt(mlxActiveBytes())) / gb,
-                @as(f64, @floatFromInt(self.registry.reserved_bytes)) / gb,
-                self.registry.countLoadedLocked(),
-                self.registry.max_resident_models,
-                @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
-            });
-            self.registry.markUnloadedLocked(entry); // releases the reservation
-            self.registry.mutex.unlock(self.io);
-            return error.NotEnoughMemory;
-        };
-        n_victims = n;
-        // Drain readers on each victim before the inference thread frees it.
-        for (victims_buf[0..n_victims]) |v| self.registry.waitForRefcountZeroLocked(v);
+                self.registry.markUnloadedLocked(entry); // releases the reservation
+                self.registry.mutex.unlock(self.io);
+                return error.NotEnoughMemory;
+            };
+            n_victims = n;
+            // Drain readers on each victim before the inference thread frees it.
+            for (victims_buf[0..n_victims]) |v| self.registry.waitForRefcountZeroLocked(v);
+        }
         self.registry.mutex.unlock(self.io);
     }
 
@@ -1049,6 +1075,11 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     req.gguf = owned.gguf;
 
     {
+        errdefer if (no_eviction) {
+            self.registry.mutex.lockUncancelable(self.io);
+            self.registry.markUnloadedLocked(entry);
+            self.registry.mutex.unlock(self.io);
+        };
         self.queue_mu.lockUncancelable(self.io);
         defer self.queue_mu.unlock(self.io);
         if (self.shutdown.load(.acquire)) return error.Shutdown;
@@ -1137,21 +1168,27 @@ pub fn unloadModel(self: *Scheduler, id_or_empty: []const u8) !void {
 /// before committing. (`planEvictionsLocked` picks and marks under one
 /// hold instead; the sweep cannot, because the unload itself is slow.)
 pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64) !void {
-    return unloadModelImpl(self, id_or_empty, idle_window_ms, false);
+    return unloadModelWithPolicy(self, id_or_empty, idle_window_ms, false);
 }
 
-/// Idle-only unload for `POST /v1/unload-model` `{"if_idle": true}`: refuses
-/// `.loading` and in-use entries with `error.ModelBusy` instead of waiting or
-/// succeeding as a no-op.
+/// Idle-only unload refuses loading or busy models instead of waiting.
 pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
-    return unloadModelImpl(self, id_or_empty, 0, true);
+    return unloadModelImpl(self, id_or_empty, 0, true, false);
 }
 
-fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
+pub fn unloadModelWithPolicy(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, guarded: bool) !void {
+    return unloadModelImpl(self, id_or_empty, idle_window_ms, false, guarded);
+}
+
+fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool, guarded: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
     {
         self.registry.mutex.lockUncancelable(self.io);
         wait: while (true) {
+            if (guarded and (self.registry.guarded_encoder != entry or std.mem.eql(u8, self.registry.default_id, entry.id))) {
+                self.registry.mutex.unlock(self.io);
+                return error.ModelAdmissionRefused;
+            }
             switch (entry.state) {
                 // Already free (or failed-load stub) → nothing to do.
                 .unloaded, .error_state => {
@@ -1191,6 +1228,11 @@ fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i
 
     var req = UnloadRequest{ .entry = entry };
     {
+        errdefer if (guarded) {
+            self.registry.mutex.lockUncancelable(self.io);
+            self.registry.unmarkEvictingLocked(entry);
+            self.registry.mutex.unlock(self.io);
+        };
         self.queue_mu.lockUncancelable(self.io);
         defer self.queue_mu.unlock(self.io);
         // On shutdown the entry stays `.evicting`; `Scheduler.deinit`
@@ -1322,7 +1364,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
-    if (slot.sampling.constraint != null) return .grammar;
+    if (slot.sampling.constraint != null and
+        (slot.legacy_gen == null or !slot.legacy_gen.?.reasoningBatchReady())) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
     if (slot.sampling.penalized()) return .penalty;
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.

@@ -209,6 +209,7 @@ fn isStringPlain(b: []const u8) bool {
 }
 
 pub const BuildError = error{OutOfMemory};
+pub const MaskError = std.mem.Allocator.Error || error{DeadGrammar};
 
 /// Precompute the byte sequence for every token id in `tokenizer`.
 ///
@@ -273,18 +274,16 @@ pub const MaskResult = struct { allowed: u32, probed: u32 };
 ///
 /// Special handling:
 ///   * EOS token is allowed iff `grammar.isComplete()`.
-///   * If `grammar.isDead()`, the entire vocab is permitted (graceful fallback,
-///     matching the user-selected `ignore_mask` policy).
+///   * A dead grammar is an explicit error, never unconstrained output.
 pub fn buildMask(
     grammar: *Grammar,
     token_bytes: *const TokenBytes,
     mask: []bool,
-) std.mem.Allocator.Error!MaskResult {
+) MaskError!MaskResult {
     std.debug.assert(mask.len == token_bytes.bytes.len);
 
     if (grammar.isDead()) {
-        @memset(mask, true);
-        return .{ .allowed = @intCast(mask.len), .probed = 0 };
+        return error.DeadGrammar;
     }
 
     @memset(mask, false);
@@ -479,7 +478,7 @@ test "buildMask: rejects multi-byte tokens that violate schema" {
     try testing.expect(!mask[2]);
 }
 
-test "buildMask: dead grammar permits everything (graceful fallback)" {
+test "buildMask: dead grammar rejects instead of allowing unconstrained output" {
     var schema = try parseSchema(testing.allocator, "{\"type\":\"boolean\"}");
     defer schema.deinit();
 
@@ -501,12 +500,7 @@ test "buildMask: dead grammar permits everything (graceful fallback)" {
     defer tb.deinit();
 
     var mask: [3]bool = undefined;
-    const count = (try buildMask(&g, &tb, &mask)).allowed;
-
-    try testing.expect(mask[0]);
-    try testing.expect(mask[1]);
-    try testing.expect(mask[2]);
-    try testing.expectEqual(@as(u32, 3), count);
+    try testing.expectError(error.DeadGrammar, buildMask(&g, &tb, &mask));
 }
 
 /// Reference: the naive full-vocabulary walk the fast path must agree with.

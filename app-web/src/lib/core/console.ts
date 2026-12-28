@@ -44,6 +44,11 @@ const apiReference = [
   },
   {
     method: "POST",
+    path: "/v1/chat/token-count",
+    description: N("Tokens + hash (text only)"),
+  },
+  {
+    method: "POST",
     path: "/v1/completions",
     description: N("Legacy text completions"),
   },

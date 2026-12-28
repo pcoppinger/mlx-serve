@@ -51,18 +51,19 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
 /// Unloads idle models, oldest first, when that lets a load of `weights` fit in RAM: as few as fit
 /// it, none when it already fits or when even all of them cannot (`planRamEvictionsLocked`). Runs
 /// past `--skip-mem-preflight` too: an idle model reloads, an overcommitted Mac kills the server.
-pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
-    const room = loadRamRoom() orelse return;
+pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) !void {
+    const room = loadRamRoom();
     const need = loadRequirementBytes(weights);
     var victims: [16]*LoadedModel = undefined;
     sch.registry.mutex.lockUncancelable(sch.io);
-    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room, need);
+    const planned = sch.registry.planLoadRamEvictionsLocked(keep_id, &victims, room, need);
     sch.registry.mutex.unlock(sch.io);
+    const n = try planned;
     if (n == 0) return;
     log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
         keep_id,
         @as(f64, @floatFromInt(need)) / 1_073_741_824.0,
-        @as(f64, @floatFromInt(room)) / 1_073_741_824.0,
+        @as(f64, @floatFromInt(room.?)) / 1_073_741_824.0,
         n,
     });
     evictResident(sch, victims[0..n]);

@@ -294,6 +294,7 @@ fn diagFind(list: []const u8, token: []const u8, out: []u8) ?[*:0]const u8 {
 
 /// Every environment variable the code reads, one line each; sorted by kind, then name.
 pub const vars = struct {
+    pub const MLX_SERVE_REQUEST_PHASE_TRACE: Var = .{ .kind = .public, .type = .flag, .default = "off", .owner = "sdk/util", .since = "26.11.1", .doc = "Request-correlated phase timings without payload logging" };
     // ── public ──
     pub const CUDA_HOME: Var = .{ .kind = .public, .type = .text, .default = "/usr/local/cuda or /opt/cuda when present", .owner = "mlx", .since = "26.10.2", .doc = "CUDA toolkit root for MLX's JIT on Linux; exported when unset" };
     pub const CUDA_PATH: Var = .{ .kind = .public, .type = .text, .default = "unset", .owner = "mlx", .since = "26.10.2", .doc = "Windows CUDA toolkit: its bin goes first on PATH, and it counts as CUDA_HOME" };

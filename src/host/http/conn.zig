@@ -1,5 +1,6 @@
 //! StreamHeartbeat, Conn
 
+const request_phase = @import("../../sdk/util/request_phase_trace.zig");
 const std = @import("std");
 const win_io = @import("../../sdk/util/win_io.zig");
 const builtin = @import("builtin");
@@ -106,6 +107,8 @@ pub const Conn = struct {
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
     priority: bool = false,
+    phase_trace: request_phase.Trace = .{},
+    disconnect_traced: bool = false,
 
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
@@ -113,6 +116,8 @@ pub const Conn = struct {
         c.client = .other;
         c.priority = false;
         c.clearAblation();
+        c.phase_trace = .{};
+        c.disconnect_traced = false;
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
         c.read_state = stream.reader(io, &c.read_buf);
@@ -303,8 +308,15 @@ pub const Conn = struct {
     }
 
     pub fn peerClosed(c: *Conn) bool {
-        if (comptime builtin.os.tag == .windows)
-            return (win_io.poll(c.stream.socket.handle, win_io.GONE, 0) catch return false) != 0;
+        var closed = false;
+        defer if (closed and !c.disconnect_traced) {
+            c.phase_trace.emit(c.io, .disconnect_detected, 0, 0);
+            c.disconnect_traced = true;
+        };
+        if (comptime builtin.os.tag == .windows) {
+            closed = (win_io.poll(c.stream.socket.handle, win_io.GONE, 0) catch return false) != 0;
+            return closed;
+        }
         const fd = c.stream.socket.handle;
         var fds = [_]std.posix.pollfd{.{
             .fd = fd,
@@ -314,12 +326,18 @@ pub const Conn = struct {
         const n = std.posix.poll(&fds, 0) catch return false;
         if (n == 0) return false;
         const revents = fds[0].revents;
-        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return true;
+        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+            closed = true;
+            return true;
+        }
         if ((revents & std.posix.POLL.IN) == 0) return false;
         var peek_buf: [1]u8 = undefined;
         const flags: c_int = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
         const r = std.c.recv(fd, &peek_buf, peek_buf.len, flags);
-        if (r == 0) return true; // FIN: peer closed cleanly
+        if (r == 0) {
+            closed = true;
+            return true;
+        } // FIN: peer closed cleanly
         return false; // negative (EAGAIN) or data available → assume alive
     }
 };
@@ -337,11 +355,9 @@ test "Conn.peerClosed: alive socket returns false, closed peer returns true" {
     const server_fd = sv[0];
     const client_fd = sv[1];
 
-    // Build a Conn that wraps the server-side fd. We only need
-    // `stream.socket.handle` for peerClosed, so the Reader/Writer state
-    // can stay zeroed.
+    // Initialize all connection-owned diagnostic and socket state.
     var conn: Conn = undefined;
-    conn.stream = .{ .socket = .{ .handle = server_fd, .address = undefined } };
+    Conn.init(&conn, .{ .socket = .{ .handle = server_fd, .address = undefined } }, testing.io);
 
     // Healthy connection: no data pending, no FIN → peerClosed returns false.
     try testing.expect(!conn.peerClosed());
@@ -354,6 +370,24 @@ test "Conn.peerClosed: alive socket returns false, closed peer returns true" {
     const closed = conn.peerClosed();
     _ = std.c.close(server_fd);
     try testing.expect(closed);
+}
+
+test "request phase trace disconnect observation retains the exact request identity" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[0]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    conn.phase_trace = request_phase.Trace.begin(testing.io, true, "private request", .http);
+    const original = conn.phase_trace;
+    try testing.expect(!conn.peerClosed());
+    try testing.expect(!conn.disconnect_traced);
+    _ = std.c.close(sv[1]);
+    try testing.expect(conn.peerClosed());
+    try testing.expect(conn.disconnect_traced);
+    try testing.expect(conn.peerClosed());
+    try testing.expectEqual(original.id, conn.phase_trace.id);
+    try testing.expectEqualSlices(u8, &original.sha256, &conn.phase_trace.sha256);
 }
 
 /// Runs `Conn.close` after one response, with a peer that stays connected, and checks whether it

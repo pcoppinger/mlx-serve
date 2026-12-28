@@ -43,7 +43,7 @@ Reasoning, budgets, agents:
 - **Agent output share is ctx/2; compaction reserve ctx/4 capped 20000** (`host/launch/budget.zig`, served as each chat row's `agent_budget`; the app and the pi extension read it, never derive it); pi `settings.json` is MERGED, opencode carries `compaction` + `limit.output`.
 - **A launch below the agent's context floor WARNS, never blocks** (`budget.contextFloor`: claude 64k, opencode 32k, others 16k; the row's `agent_budget.too_small_for` drives the app's NSAlert BEFORE launch).
 - **A constrained JSON payload offset is AUTHORITATIVE** (`reasoning_protocol.Delivery`): nothing after it is re-parsed or cleaned. Guard: `tests/test_json_schema_protocol_routing.py`.
-- **Schema-mask surfaces share one policy** (`schemaMasksThinking`, #331): defer only across bare `<think>` + atomic closer with no finite budget; tools present = no mask. Guard: `tests/test_json_schema_thinking.sh`.
+- **Schema-mask surfaces share one policy** (`schemaMasksThinking`, #331): defer only across a resolved reasoning protocol; finite schema budgets close through that protocol; tools present = no mask. Guard: `tests/test_json_schema_thinking.sh`.
 
 Request parsing + media:
 - **OpenAI audio OUT is the card's recipe, never a free prompt** (`api/speech.zig`): `modalities` + `audio{voice, format}` injects the voice-chat system line and prefills `mixed_start`; a spoken reply is stored (`Store`, 1 h) so a later turn's `audio.id` replays its transcript; with `tools` only where the card speaks them (`SpeechFacts.tools`, the `speech_tools` capability: no prefill, a reply that never speaks is parsed for `tool_calls`), else a named 400; unknown id, mp3, a wav stream are named 400s. Guard: `tests/test_lfm3.sh`.
@@ -80,3 +80,5 @@ Sampling + logprobs + streams:
 LAN + console:
 - **LAN**: per-INTERFACE dns_sd callbacks, loopback-first fetches, eviction via `attemptKnown`; proxying bounded by the TUNNEL MARKER (`isTunneledRequest` at gate AND dispatch, ONE hop, `error.SelfFetch`).
 - **Console** (`app-web/`, Svelte): `src/html/index.html` is BUILT, never hand-edited: change the source, `npm run build`, commit both. Rules + guards: `app-web/CLAUDE.md`; `tests/test_index_page.sh` serves it headless. Metrics are on when `GET /metrics.json` is not 503.
+
+- **Exact chat admission shares generation rendering** (`POST /v1/chat/token-count`): text only, exact request SHA256, no model forward. Schema continuation replays the exact UTF-8 prefix and emits only its suffix.

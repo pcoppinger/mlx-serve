@@ -1,5 +1,6 @@
 //! What a load and a request hand the GPU thread, and the ledger of memory promised to admitted requests.
 
+const request_phase = @import("../../sdk/util/request_phase_trace.zig");
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const handles = @import("../../abi/mlx_handles.zig");
@@ -218,6 +219,7 @@ pub const SubmitParams = struct {
     client: metrics_mod.Client = .other,
     /// The request's `X-MLX-Priority: high` (`Conn.priority`).
     priority: bool = false,
+    phase_trace: request_phase.Trace = .{},
     /// Qwen3-VL interleaved M-RoPE: server-computed flat [3 × mrope_total] i32
     /// position-id table + decode delta. Ownership of `mrope_pos` transfers to
     /// the slot; freed on slot.deinit. Null for non-image / non-Qwen requests.

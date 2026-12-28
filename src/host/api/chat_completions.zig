@@ -1,5 +1,12 @@
 //! handleChatCompletions; constrained emit, handleNonStreamingGeneration
 
+const sendSchemaError = @import("schema_check.zig").sendSchemaError;
+const schemaContinuationFinishReason = @import("request_text.zig").schemaContinuationFinishReason;
+const schemaContinuationRejectReason = @import("request_text.zig").schemaContinuationRejectReason;
+const schemaContinuationPrefix = @import("request_text.zig").schemaContinuationPrefix;
+const schemaContinuationRequested = @import("request_text.zig").schemaContinuationRequested;
+const requestPhaseSpecModes = @import("request_options.zig").requestPhaseSpecModes;
+const bindSchemaReasoningBudget = @import("../chat/reasoning/request.zig").bindSchemaReasoningBudget;
 const std = @import("std");
 const ablation = @import("ablation.zig");
 const schema_check = @import("schema_check.zig");
@@ -80,7 +87,6 @@ const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
-const requestSpecModes = @import("request_options.zig").requestSpecModes;
 const handleStreamingGeneration = @import("chat_stream.zig").handleStreamingGeneration;
 const StreamLogprobs = @import("logprobs.zig").StreamLogprobs;
 const sendSSEChunk = @import("../http/sse.zig").sendSSEChunk;
@@ -135,6 +141,17 @@ pub fn handleChatCompletions(
     lm: *LoadedModel,
     export_mode: bool,
 ) !void {
+    return handleChatRequest(allocator, stream, body, lm, false, export_mode);
+}
+
+pub fn handleChatRequest(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    body: []const u8,
+    lm: *LoadedModel,
+    count_only: bool,
+    export_mode: bool,
+) !void {
     // NOTE: no `lm.transformer.?` here — this handler also serves engine-backed
     // models (GGUF/llama) whose `transformer` is null. The only MLX-specific
     // gate below reads `config.has_hybrid_layers` (valid for every model incl. the
@@ -183,6 +200,13 @@ pub fn handleChatCompletions(
         return;
     }
     const messages_val = root.get("messages").?;
+    // Counting is CPU-only. Refuse media before decoding or encoding it.
+    if (count_only) for (messages_val.array.items) |msg| {
+        if (msg != .object or (if (msg.object.get("content")) |v| v != .string and v != .null else false)) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Chat token counting requires text-only messages", 400);
+            return;
+        }
+    };
 
     var messages = std.ArrayList(chat_mod.Message).empty;
     var image_decode_failed = false;
@@ -725,7 +749,19 @@ pub fn handleChatCompletions(
             messages.items[0].content = combined;
         } else try messages.insert(allocator, 0, .{ .role = "system", .content = line, .tool_calls = null, .tool_call_id = null });
     }
-    const continue_final = continueFinalMessageRequested(root, messages.items);
+    const schema_continuation = schemaContinuationRequested(root);
+    const schema_prefix: ?[]const u8 = if (schema_continuation) schemaContinuationPrefix(root) else null;
+    if (schema_continuation) {
+        if (schema_prefix == null) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "JSON schema continuation requires a final assistant message with nonempty text and no tool calls", 400);
+            return;
+        }
+        if (schemaContinuationRejectReason(has_tools, enable_thinking, lm.transformer != null, stop_sequences.items.len)) |reason| {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            return;
+        }
+    }
+    const continue_final = continueFinalMessageRequested(root, messages.items) or schema_continuation;
     if (continue_final) if (continuationRejectReason(lm.engineOwnsTemplate())) |reason| {
         log.warn("  -> 400 (continuation unsupported by the embedded engine)\n", .{});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -741,6 +777,7 @@ pub fn handleChatCompletions(
     }
     // The request's `chat_template_kwargs` merge over the model's for this render only.
     var render_config = chat_config.*;
+    render_config.exact_continuation = schema_continuation;
     const request_kwargs: ?[]const u8 = if (root.get("chat_template_kwargs")) |kw|
         (if (kw == .object) try chat_mod.mergeTemplateKwargs(allocator, chat_config.chat_template_kwargs, kw.object) else null)
     else
@@ -751,14 +788,13 @@ pub fn handleChatCompletions(
     var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, if (effort_cfg) |e| e.effort else null, continue_final);
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
-    if (grammar_schema_val != null and !has_tools and enable_thinking and reasoning_budget < 0) {
+    if (grammar_schema_val != null and !has_tools and enable_thinking) {
         schema_proto_active = resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, prompt_ids_raw, &schema_proto, true);
     }
     switch (schemaMasksThinking(
         grammar_schema_val != null,
         has_tools,
         enable_thinking,
-        reasoning_budget >= 0,
         schema_proto_active,
     )) {
         .deferred => {},
@@ -772,7 +808,9 @@ pub fn handleChatCompletions(
         .no_mask, .token_zero => schema_proto_active = false,
     }
     if (grammar_schema_val != null and !has_tools and !enable_thinking and lm.transformer != null) {
-        if (!resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, prompt_ids_raw, &schema_proto, false)) {
+        if (schema_continuation) {
+            schema_proto = rp_mod.Protocol.jsonOnly();
+        } else if (!resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, prompt_ids_raw, &schema_proto, false)) {
             schema_proto = rp_mod.Protocol.jsonOnly();
         }
         schema_proto_active = true;
@@ -783,6 +821,14 @@ pub fn handleChatCompletions(
         prompt_ids_raw[prompt_ids_raw.len - 1] = config.speech().?.mixed_start;
     }
     const tokenize_ns = tokenize_sw.read();
+
+    if (count_only) {
+        defer allocator.free(prompt_ids_raw);
+        const response = try chatTokenCountResponse(allocator, body, model_name, prompt_ids_raw.len, getEffectiveContextLength(config));
+        defer allocator.free(response);
+        try sendResponse(stream, "200 OK", "application/json", response);
+        return;
+    }
 
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) \n", .{ messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count });
@@ -926,6 +972,14 @@ pub fn handleChatCompletions(
                     sc.deferWithProtocol(&schema_proto);
                     deferred = schema_proto.startState().phase != .json_body;
                 }
+                if (schema_prefix) |prefix| {
+                    sc.prime(prefix) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Continuation prefix is not valid UTF-8 or is not a legal JSON-body prefix of the supplied schema", 400);
+                        return;
+                    };
+                    log.info("[grammar] primed JSON schema with {d} prefix bytes\n", .{prefix.len});
+                }
                 sampling.constraint = &sc.constraint;
                 if (deferred) {
                     log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
@@ -933,16 +987,18 @@ pub fn handleChatCompletions(
                     log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
                 }
             } else |err| {
-                log.warn("[grammar] schema parse failed ({s}); falling back to prompt-only enforcement\n", .{@errorName(err)});
+                try sendSchemaError(allocator, stream, err, .openai);
+                return;
             }
         }
     }
 
     // A decode-time bound owns the budget; the surfaces then deliver the
     // whole (closed) thought instead of trimming it.
-    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget, has_tools);
+    bindSchemaReasoningBudget(sampling.constraint, reasoning_budget);
+    var think_bound = if (schema_proto_active) null else armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget, has_tools);
     defer if (think_bound) |tb| allocator.free(tb.forced);
-    const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
+    const surface_budget: i32 = if (schema_proto_active or think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
     if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
@@ -1053,6 +1109,7 @@ pub fn splitConstrainedResponse(allocator: std.mem.Allocator, routed: *?rp_mod.D
         if (c.proto) |p| {
             routed.* = rp_mod.Delivery.init(p);
             const d = &routed.*.?;
+            d.content_started = c.primed;
             d.payload_byte = payload_byte;
             try d.feed(allocator, text);
             try d.finish(allocator);
@@ -1117,7 +1174,7 @@ fn handleNonStreamingGeneration(
     //   2. PLD next if requested AND no logprobs AND no grammar constraint
     //      (constrained decode requires per-token state advancement).
     //   3. Otherwise the regular pipeline.
-    const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
+    const spec = requestPhaseSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.constraint, if (sampling.constraint != null) sampling.penalized() else sampling.shapesLogits(), logprobs_n, requestHasCompany());
     const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
@@ -1148,7 +1205,7 @@ fn handleNonStreamingGeneration(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
 
     var final_text: []const u8 = result.text;
-    var finish_reason = result.finish_reason;
+    var finish_reason = try schemaContinuationFinishReason(sampling, result.finish_reason);
     if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
         final_text = result.text[0..cut.index];
         finish_reason = "stop";
@@ -1436,4 +1493,16 @@ test "a reply's usage caps its re-encoded reasoning tokens at completion_tokens"
     const json = try formatChatReply(a, testing.io, "m", .{ .content = "\"ok\"", .reasoning = "", .audio = "" }, "null", "stop", result, .{ .reasoning_tokens = 51, .audio = "" }, "");
     const usage = (try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{})).object.get("usage").?.object;
     try testing.expectEqual(@as(?i64, 50), if (usage.get("completion_tokens_details")) |d| d.object.get("reasoning_tokens").?.integer else null);
+}
+
+fn chatTokenCountResponse(allocator: std.mem.Allocator, body: []const u8, model: []const u8, prompt_tokens: usize, context_tokens: usize) ![]u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body, &hash, .{});
+    const hex = std.fmt.bytesToHex(hash, .lower);
+    var result = std.ArrayList(u8).empty;
+    errdefer result.deinit(allocator);
+    try result.appendSlice(allocator, "{\"model\":");
+    try chat_mod.appendJsonString(allocator, &result, model);
+    try result.print(allocator, ",\"request_sha256\":\"{s}\",\"prompt_tokens\":{d},\"context_tokens\":{d}}}", .{ hex, prompt_tokens, context_tokens });
+    return result.toOwnedSlice(allocator);
 }

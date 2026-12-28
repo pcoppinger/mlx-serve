@@ -1,4 +1,5 @@
 //! Generator.InitOptions and the hooks the scheduler hands a generator.
+const request_phase = @import("../../../sdk/util/request_phase_trace.zig");
 const std = @import("std");
 const transformer_mod = @import("../transformer.zig");
 const drafter_mod = @import("../../../plugins/gemma4/assistant_drafter.zig");
@@ -17,7 +18,6 @@ const LogprobResult = @import("../sampling/logprobs.zig").LogprobResult;
 const MtpHeadRef = @import("../spec/mtp_head_ref.zig").MtpHeadRef;
 const MtpRestored = @import("../spec/mtp_head_ref.zig").MtpRestored;
 const deinit = @import("generator.zig").Generator.deinit;
-
 
 /// Receiver for SSM checkpoints salvaged out of a cancelled prefill.
 /// `initWithOptions` captures stride checkpoints into a local list that
@@ -197,6 +197,7 @@ pub const InitOptions = struct {
     /// `initWithOptions` returns `error.Cancelled` instead of grinding
     /// out the rest of a multi-minute ghost prefill.
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    phase_trace: request_phase.Trace = .{},
     /// When the chunk loop aborts on `cancel_flag`, the SSM checkpoints
     /// captured so far move into this sink instead of dying with the
     /// failed construction — the scheduler salvages a partial-prefix
@@ -266,7 +267,6 @@ pub const ChunkWidthHook = struct {
 };
 
 // ── tests ──
-
 
 test "InitOptions.lookup_prompt overrides prompt_ids_owned source" {
     // When the server's cache-reuse path forwards only a trailing-tail

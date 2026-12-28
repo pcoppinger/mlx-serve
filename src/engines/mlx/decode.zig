@@ -1,5 +1,6 @@
 //! The decode tick: grouping, single-slot ticks.
 
+const io_util = @import("../../sdk/util/io_util.zig");
 const std = @import("std");
 const keep_awake = @import("runtime/keep_awake.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -55,6 +56,20 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     keep_awake.tick(sch.io, active.len);
     if (active.len == 0) return;
+
+    var company: ?bool = null;
+    for (active) |slot| if (slot.legacy_gen) |*gen| {
+        if (gen.sampling.constraint == null) continue;
+        if (company == null) {
+            sch.queue_mu.lockUncancelable(sch.io);
+            company = sch.in_flight > 1;
+            sch.queue_mu.unlock(sch.io);
+        }
+        gen.prepareReasoningToken(slot.allocator, company.?) catch |err| {
+            slot.markError(@errorName(err));
+            return err;
+        };
+    };
 
     // Publish the in-flight generated-token aggregate for the gauge sampler.
     // Runs after the whole tick (all decode work + any finishSlot calls) on
@@ -267,10 +282,9 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
 pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
     var inner_err: ?anyerror = null;
     runSingleDecodeTickInner(sch, slot) catch |e| switch (e) {
-        // A reasoning-protocol dead end is this request's failure; the tick
-        // error path would fail every active slot.
-        error.NoValidProtocolToken, error.InvalidProtocolTransition, error.InvalidProtocolPayload => {
-            log.err("[grammar] reasoning protocol failed ({s}); failing this request only\n", .{@errorName(e)});
+        // Constraint dead ends belong to this request, not the active group.
+        error.NoSchemaToken, error.DeadGrammar, error.InvalidGrammarToken, error.NoValidProtocolToken, error.InvalidProtocolTransition, error.InvalidProtocolPayload => {
+            log.err("[grammar] constrained decode failed ({s}); failing this request only\n", .{@errorName(e)});
             slot.markError(@errorName(e));
         },
         else => inner_err = e,
@@ -652,4 +666,57 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         try testing.expect(bound.fired);
         try testing.expectEqual(.errored, slot.state);
     }
+}
+
+test "schema token exhaustion fails only its request and does not escape the serial tick" {
+    const a = testing.allocator;
+    const arena = std.heap.ArenaAllocator.init(a);
+    var tb = try @import("../../sdk/grammar/token_mask.zig").TokenBytes.init(arena, &.{null}, 0);
+    defer tb.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer parsed.deinit();
+    var sc: generate_mod.SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    var xfm: Transformer = undefined;
+    xfm.s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(xfm.s);
+    var model: model_registry_mod.LoadedModel = undefined;
+    model.transformer = null;
+    var slot: Slot = undefined;
+    slot.io = std.Io.Threaded.global_single_threaded.io();
+    slot.allocator = a;
+    slot.out_mu = .init;
+    slot.out_cond = .init;
+    slot.out_event = .unset;
+    slot.finished = false;
+    slot.phase_trace = .{};
+    slot.error_code = null;
+    defer if (slot.error_code) |name| a.free(name);
+    slot.model = &model;
+    slot.enable_mtp = false;
+    slot.enable_drafter = false;
+    slot.enable_pld = false;
+    slot.planner_force_plain = false;
+    slot.legacy_gen = .{
+        .xfm = &xfm,
+        .ctx = undefined,
+        .tok = undefined,
+        .next_token_id = 0,
+        .step = 0,
+        .max_tokens = 8,
+        .sampling = .{ .constraint = &sc.constraint },
+        .prompt_tokens = 0,
+        .completion_tokens = 0,
+        .finish_reason = "length",
+        .done = false,
+        .eos_token_ids = &.{0},
+        .generated_ids = .empty,
+        .timeout_ns = 0,
+        .timer = io_util.Stopwatch.init(slot.io),
+        .has_pending_logits = true,
+    };
+    var sch: Scheduler = undefined;
+    try runSingleDecodeTick(&sch, &slot);
+    try testing.expectEqualStrings("NoSchemaToken", slot.error_code.?);
 }

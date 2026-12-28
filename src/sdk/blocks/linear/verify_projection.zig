@@ -301,6 +301,29 @@ fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
         total += width;
     }
     if (total != xs[1] or total > (if (wide) VERIFY_JOINED_MAX_ROWS else 24)) return null;
+    if (total == 12 and n >= 2560 and qp.bits == 8 and qp.group_size == 64) {
+        // Preserve each slot's reduction at the mixed-width exactness boundary.
+        var rows: [8]mlx.mlx_array = undefined;
+        var count: usize = 0;
+        defer for (rows[0..count]) |row| {
+            _ = mlx.mlx_array_free(row);
+        };
+        var at: c_int = 0;
+        for (widths) |width| {
+            var chunk = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(chunk);
+            try mlx.check(mlx.mlx_slice(&chunk, x, &.{ 0, at, 0 }, 3, &.{ 1, at + width, k }, 3, &.{ 1, 1, 1 }, 3, s));
+            rows[count] = try @import("qmatmul.zig").qmatmulBits(chunk, w, sc, bi, 8, 64, .affine, s);
+            count += 1;
+            at += width;
+        }
+        const vec = mlx.mlx_vector_array_new_data(&rows, count);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var result = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(result);
+        try mlx.check(mlx.mlx_concatenate_axis(&result, vec, 1, s));
+        return result;
+    }
     if (total == 12 and n >= 2048 and qp.bits == 8 and qp.group_size == 64) {
         if (try verifyWideProjection(s, x, w, sc, bi, 6)) |value| {
             mtp_verify_kernel_calls[0] +%= 1;

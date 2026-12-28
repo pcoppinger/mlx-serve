@@ -8,6 +8,14 @@ afterEach(() => ui?.unmount());
 const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, " ").trim() ?? "";
 
 describe("API reference pane", () => {
+  it("makes text-only chat token admission discoverable", async () => {
+    ui = await mountApp({ hash: "#api" });
+    const row = ui.qa(".api-table tbody tr").find((el) => text(el).includes("/v1/chat/token-count"));
+    expect(text(row)).toContain("POST");
+    expect(text(row)).toContain("text only");
+    expect(row?.querySelector("a")).toBeNull();
+  });
+
   it("opens with a runnable curl example for this server and its chat model, and no key", async () => {
     ui = await mountApp({ hash: "#api", api: mockApi([chatModel]) });
     const example = ui.q("pre")!.textContent!;

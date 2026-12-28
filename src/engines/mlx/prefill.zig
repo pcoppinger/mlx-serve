@@ -188,6 +188,8 @@ fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transf
 }
 
 pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
+    slot.phase_trace.emit(sch.io, .prefill_started, 0, 0);
+    defer slot.phase_trace.emit(sch.io, .prefill_finished, 0, 0);
     // Mark the phase for the whole of prefill, and clear both signals on EVERY
     // exit path (success, cancel, error). `requests_prefilling` flips at entry
     // so the panel isn't blind until the first chunk lands; the chunk loop in
@@ -360,6 +362,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             const mtp_head = if (mtp_target) |*mc| mc.head() else null;
             // Restore by move: the slot names itself, opting into the checkout; `finishSlot`
             // releases it on every path that ends the slot.
+            slot.phase_trace.emit(sch.io, .cache_restore_started, 0, 0);
             const lookup = hc.lookupAndRestoreWithMedia(
                 &slot.cache,
                 &slot.moe_seq_offset,
@@ -376,6 +379,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
             };
+            slot.phase_trace.emit(sch.io, .cache_restore_finished, lookup.matched, 0);
             if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
                 hot_matched = @intCast(lookup.matched);
                 prefill_tokens = slot.full_prompt[hot_matched..];
@@ -668,6 +672,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // when the client disconnects; the chunk loop checks it between
             // chunks so a ghost 40K prefill stops within one chunk.
             .cancel_flag = &slot.cancelled,
+            .phase_trace = slot.phase_trace,
             // Salvage sink: on abort the Generator moves its captured SSM
             // stride checkpoints here (they die with the failed
             // construction otherwise) so the cancelled-prefill commit can

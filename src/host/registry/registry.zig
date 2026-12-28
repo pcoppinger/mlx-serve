@@ -544,6 +544,9 @@ pub const ModelRegistry = struct {
     /// The default came from a headless load, not `--model` or an explicit
     /// `setDefault`, so it follows the latest chat-capable load.
     default_promoted: bool = false,
+    /// One explicitly admitted benchmark encoder, from claim through unload.
+    /// Read and changed only under mutex.
+    guarded_encoder: ?*LoadedModel = null,
 
     /// Cap on `.ready` entries. ensureLoaded evicts before exceeding.
     max_resident_models: u32,
@@ -933,6 +936,27 @@ pub const ModelRegistry = struct {
         }
     }
 
+    /// Exact, ready-only lookup. The reference prevents unload during the request.
+    pub fn borrowGuardedEncoder(self: *ModelRegistry, id: []const u8) !*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.entries.get(id) orelse return error.UnknownModelId;
+        if (entry.state != .ready or self.guarded_encoder != entry) return error.NotLoaded;
+        _ = entry.refcount.fetchAdd(1, .acq_rel);
+        return entry;
+    }
+
+    /// Match the current default and hold it in one critical section. Never wait or start a load.
+    pub fn borrowResidentDefault(self: *ModelRegistry, id: []const u8) !*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.entries.get(id) orelse return error.UnknownModelId;
+        if (!std.mem.eql(u8, id, self.default_id)) return error.NotResidentDefault;
+        if (entry.state != .ready) return error.NotLoaded;
+        _ = entry.refcount.fetchAdd(1, .acq_rel);
+        return entry;
+    }
+
     /// An entry's state changed: wake the waiters and move the generation.
     fn stateChanged(self: *ModelRegistry) void {
         _ = self.generation.fetchAdd(1, .monotonic);
@@ -952,11 +976,25 @@ pub const ModelRegistry = struct {
         return true;
     }
 
+    /// Refuse before claiming a slot or marking a victim. Caller holds mutex.
+    pub fn tryBeginGuardedEncoderLocked(self: *ModelRegistry, entry: *LoadedModel, estimated: u64, live_bytes: u64) bool {
+        if (self.guarded_encoder != null or std.mem.eql(u8, self.default_id, entry.id)) return false;
+        const used = @max(self.current_resident_bytes, live_bytes) +| self.reserved_bytes;
+        const cap = self.max_resident_mem;
+        if (cap == 0 or estimated == 0 or used > cap or estimated > cap - used) return false;
+        if (self.countSlotsLocked(entry.id) >= self.max_resident_models) return false;
+        if (!self.tryBeginLoadLocked(entry)) return false;
+        self.reserveLoadLocked(entry, estimated);
+        self.guarded_encoder = entry;
+        return true;
+    }
+
     /// Phase D: roll back a failed load attempt back to `.unloaded` so a
     /// later request can retry. Caller holds `mutex`. The entry's resident
     /// fields should already be cleaned up (or never installed) before
     /// calling.
     pub fn markUnloadedLocked(self: *ModelRegistry, entry: *LoadedModel) void {
+        if (self.guarded_encoder == entry) self.guarded_encoder = null;
         self.releaseReservationLocked(entry);
         entry.state = .unloaded;
         entry.bytes_resident = 0;
@@ -994,6 +1032,7 @@ pub const ModelRegistry = struct {
         // Defensive: cap subtraction at zero in case of double-call.
         // (unloadResident sets bytes_resident=0 itself, so we tracked the
         // pre-eviction value externally — pass-through here is a no-op.)
+        if (self.guarded_encoder == entry) self.guarded_encoder = null;
         entry.state = .unloaded;
         entry.error_name = null;
         self.stateChanged();
@@ -1168,7 +1207,7 @@ pub const ModelRegistry = struct {
         // default, so a model-less request never swaps back to an older model;
         // media engines and embedding encoders never qualify, and an explicit
         // default (`--model`, `setDefault`) is never stolen.
-        if ((self.default_id.len == 0 or self.default_promoted) and chatCapable(entry) and
+        if (self.guarded_encoder != entry and (self.default_id.len == 0 or self.default_promoted) and chatCapable(entry) and
             !std.mem.eql(u8, self.default_id, entry.id))
         {
             self.default_id = entry.id;
@@ -1303,6 +1342,18 @@ pub const ModelRegistry = struct {
         return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
     }
 
+    /// A guarded load requires measured physical headroom and never chooses
+    /// RAM eviction victims. This runs on the inference thread before loading.
+    pub fn planLoadRamEvictionsLocked(self: *ModelRegistry, id: []const u8, out: []*LoadedModel, room: ?u64, need: u64) !usize {
+        if (self.guarded_encoder) |encoder| {
+            if (std.mem.eql(u8, encoder.id, id)) {
+                if (room == null or room.? < need) return error.InsufficientMemory;
+                return 0;
+            }
+        }
+        return self.planRamEvictionsLocked(id, out, room orelse return 0, need);
+    }
+
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
     /// as make it fit, none when it already fits or when even all of them cannot. Marks each
     /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
@@ -1413,6 +1464,7 @@ pub const ModelRegistry = struct {
     /// Future `ensureLoaded` calls fail with `error.LoadFailed` until the
     /// entry is reset to `.unloaded` (Phase D may add a retry path).
     pub fn markErrorLocked(self: *ModelRegistry, entry: *LoadedModel, error_name: []const u8) void {
+        if (self.guarded_encoder == entry) self.guarded_encoder = null;
         self.releaseReservationLocked(entry);
         if (entry.error_name) |old| self.allocator.free(old);
         entry.error_name = self.allocator.dupe(u8, error_name) catch null;
@@ -1488,6 +1540,102 @@ pub const ModelRegistry = struct {
 // covered by integration tests once Phase D lands.
 
 const testing = std.testing;
+
+test "resident-only chat borrow survives retirement and refuses an in-flight unload" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 100, null);
+    defer reg.deinit();
+    const chat = try makeReadyStub(reg, "chat", 50);
+    const other = try makeReadyStub(reg, "other", 20);
+    try reg.setDefault(chat.id);
+    try testing.expectError(error.NotResidentDefault, reg.borrowResidentDefault(other.id));
+    const held = try reg.borrowResidentDefault(chat.id);
+    defer reg.release(held);
+    try testing.expectEqual(chat, held);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expectEqual(other, reg.pickLruEvictable("", false).?);
+        reg.markEvictingLocked(chat);
+    }
+    try testing.expectError(error.NotLoaded, reg.borrowResidentDefault(chat.id));
+    try testing.expectEqual(@as(u32, 1), held.refcount.load(.acquire));
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.unmarkEvictingLocked(chat);
+    }
+    try reg.setDefault(other.id);
+    try testing.expectError(error.NotResidentDefault, reg.borrowResidentDefault(chat.id));
+}
+
+test "no-eviction encoder refuses before eviction and reserves one exact side-load" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 3, 100, null);
+    defer reg.deinit();
+    const chat = try makeReadyStub(reg, "chat", 50);
+    reg.default_id = chat.id;
+    reg.default_promoted = true;
+    const first = try reg.registerStub("encoder-a", "encoder-a", 30);
+    const second = try reg.registerStub("encoder-b", "encoder-b", 20);
+    const cfg = try testing.allocator.create(ModelConfig);
+    cfg.* = .{ .model_type = "qwen3", .pooling_mode = .last_token };
+    first.config = cfg;
+
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    var victims: [2]*LoadedModel = undefined;
+    try testing.expect(!reg.tryBeginGuardedEncoderLocked(first, 30, 75));
+    try testing.expectEqual(LoadState.unloaded, first.state);
+    try testing.expectEqual(LoadState.ready, chat.state);
+    try testing.expectEqual(@as(u64, 0), reg.reserved_bytes);
+    try testing.expect(reg.tryBeginLoadLocked(first));
+    reg.reserveLoadLocked(first, 30);
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(first.id, &victims, 75));
+    try testing.expectEqual(chat, victims[0]);
+    reg.unmarkEvictingLocked(chat);
+    reg.markUnloadedLocked(first);
+    try testing.expect(reg.tryBeginGuardedEncoderLocked(first, 30, 60));
+    try testing.expectEqual(@as(u64, 30), reg.reserved_bytes);
+    try testing.expect(!reg.tryBeginGuardedEncoderLocked(second, 20, 0));
+    try testing.expectError(error.InsufficientMemory, reg.planLoadRamEvictionsLocked(first.id, &victims, 10, 40));
+    try testing.expectError(error.InsufficientMemory, reg.planLoadRamEvictionsLocked(first.id, &victims, null, 40));
+    try testing.expectEqual(@as(usize, 0), try reg.planLoadRamEvictionsLocked(first.id, &victims, 40, 40));
+    try testing.expectEqual(LoadState.ready, chat.state);
+    reg.markReadyLocked(first, 30);
+    try testing.expectEqualStrings(chat.id, reg.default_id);
+    try testing.expect(!reg.tryBeginGuardedEncoderLocked(second, 20, 0));
+    reg.markEvictingLocked(first);
+    reg.accountEvictedLocked(first.bytes_resident);
+    reg.finalizeEvictionLocked(first);
+    try testing.expect(reg.tryBeginGuardedEncoderLocked(second, 20, 0));
+    reg.markUnloadedLocked(second);
+    try testing.expectEqual(@as(u64, 0), reg.reserved_bytes);
+    try testing.expectEqualStrings(chat.id, reg.default_id);
+    try testing.expectEqual(LoadState.ready, chat.state);
+}
+
+test "no-eviction encoder honors ordinary in-flight reservations and slot caps" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 100, null);
+    defer reg.deinit();
+    const chat = try makeReadyStub(reg, "chat", 50);
+    const pending = try reg.registerStub("other", "other", 25);
+    const encoder = try reg.registerStub("encoder", "encoder", 30);
+
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    try testing.expect(reg.tryBeginLoadLocked(pending));
+    reg.reserveLoadLocked(pending, 25);
+    try testing.expect(!reg.tryBeginGuardedEncoderLocked(encoder, 30, 0));
+    try testing.expect(!reg.tryBeginGuardedEncoderLocked(encoder, 10, 0));
+    try testing.expectEqual(LoadState.ready, chat.state);
+    try testing.expectEqual(LoadState.unloaded, encoder.state);
+    try testing.expectEqual(@as(u64, 25), reg.reserved_bytes);
+    reg.markUnloadedLocked(pending);
+    try testing.expect(reg.tryBeginGuardedEncoderLocked(encoder, 30, 0));
+    reg.markUnloadedLocked(encoder);
+}
 
 fn makeReadyStub(reg: *ModelRegistry, id: []const u8, bytes: u64) !*LoadedModel {
     const stub = try reg.registerStub(id, id, bytes);

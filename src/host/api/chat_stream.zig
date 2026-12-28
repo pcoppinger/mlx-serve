@@ -1,6 +1,8 @@
 //! StreamMode, StreamingTokenStream; handleStreamingGeneration
 
 const auth = @import("../http/auth.zig");
+const schemaContinuationFinishReason = @import("request_text.zig").schemaContinuationFinishReason;
+const pickPhaseStreamMode = @import("request_options.zig").pickPhaseStreamMode;
 const std = @import("std");
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -224,7 +226,7 @@ pub fn handleStreamingGeneration(
     // which feeds `next` (regular), `nextPld` (1..1+draft_len tokens/step),
     // or `nextDrafter` (1..block_size tokens/step) through the same
     // one-token-at-a-time interface.
-    const stream_mode = pickStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
+    const stream_mode = pickPhaseStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.constraint, sampling.penalized(), logprobs_n, requestHasCompany());
     if (stream_mode == .pld) log.info("  pld=enabled (streaming, draft_len={d}, key_len={d})\n", .{ http_server.serverState().server_config.default_pld_draft_len, http_server.serverState().server_config.default_pld_key_len });
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d})\n", .{lm.drafter_block_size});
     if (stream_mode == .mtp) log.info("  mtp=enabled (streaming, depth={d})\n", .{lm.mtp_depth});
@@ -276,6 +278,7 @@ pub fn handleStreamingGeneration(
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
         .glp = stream.glp,
+        .phase_trace = stream.phase_trace,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
@@ -352,6 +355,7 @@ pub fn handleStreamingGeneration(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     var in_think_block = prompt_opened_think and !constrained_proto;
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
+    if (delivery) |*d| d.content_started = sampling.constraint.?.primed;
     defer if (delivery) |*d| d.deinit(allocator);
     var think_closed = false; // a complete think block was already split+emitted this stream
     // Leading whitespace is suppressed until the first visible byte, so the
@@ -770,7 +774,7 @@ pub fn handleStreamingGeneration(
     ts.finalize();
 
     // Check for tool calls in accumulated text
-    var finish_reason: []const u8 = if (client_gone) "client_disconnect" else if (stopped) "stop" else ts.finish_reason;
+    var finish_reason: []const u8 = try schemaContinuationFinishReason(sampling, if (client_gone) "client_disconnect" else if (stopped) "stop" else ts.finish_reason);
     if (gated_stream and !client_gone) {
         log.debug("  checking {d} bytes of streamed text for tool calls\n", .{text_buf.items.len});
         if (log.isDebug() and text_buf.items.len > 0) {

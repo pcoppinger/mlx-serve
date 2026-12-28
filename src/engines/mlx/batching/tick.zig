@@ -93,7 +93,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
             continue;
         }
-        if (gen.has_pending_logits or gen.has_pending_token) {
+        if ((gen.has_pending_logits or gen.has_pending_token) and !gen.reasoningBatchReady()) {
             const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
                 continue;
@@ -208,11 +208,19 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     var sample_params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
     var sample_rows: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
     var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
+    var reasoning_rows: [MAX_BATCH_GROUP]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (reasoning_rows) |row| if (row.ctx != null) {
+        _ = mlx.mlx_array_free(row);
+    };
     std.debug.assert(live_n == logits_arr.len);
     std.debug.assert(live_n <= sample_params.len);
     for (batch, 0..) |slot, i| {
         sample_params[i] = slot.legacy_gen.?.sampling;
         sample_rows[i] = logits_arr[i];
+        if (slot.legacy_gen.?.reasoningBatchReady()) {
+            reasoning_rows[i] = try slot.legacy_gen.?.reasoningBatchRow(slot.allocator, logits_arr[i]);
+            sample_rows[i] = reasoning_rows[i];
+        }
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
@@ -236,6 +244,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         if (emit != 0) slot.was_pad_only = false;
         const val = sampled orelse continue;
         gen.next_token_id = @intCast(val);
+        if (reasoning_rows[i].ctx != null) gen.constraint_token_selected = true;
         if (Planner.enabled()) plannerOutputClock(slot, gen);
 
         // Stop checks (mirrors Generator.checkStop).
@@ -254,12 +263,12 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             slot.completion_tokens = gen.completion_tokens;
         }
 
-        if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
+        if (reasoning_rows[i].ctx == null and generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
             finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
             n_fin += 1;
             continue;
         }
-        if (gen.next_token_id == 0) {
+        if (reasoning_rows[i].ctx == null and gen.next_token_id == 0) {
             gen.consecutive_pad += 1;
             if (gen.consecutive_pad >= 3) {
                 finishers[n_fin] = .{ .slot = slot, .reason = "stop" };

@@ -6,6 +6,7 @@ const json_grammar = @import("json_grammar.zig");
 const json_schema = @import("json_schema.zig");
 const token_mask = @import("token_mask.zig");
 const rp_mod = @import("protocol.zig");
+const isEosId = @import("../request/stops.zig").isEosId;
 
 pub const Constraint = struct {
     grammar: *json_grammar.Grammar,
@@ -18,10 +19,46 @@ pub const Constraint = struct {
     /// opener choice. The protocol state drives the phase switches below.
     proto: ?*const rp_mod.Protocol = null,
     pstate: rp_mod.State = .{},
+    reasoning_budget: ?u32 = null,
     /// Where the constrained payload begins in the generated stream — the
     /// authoritative reasoning→answer boundary the response emitters route
     /// on. Set exactly once, at the transition; `null` until then.
     pending_span: ?rp_mod.ConstraintSpan = null,
+    primed: bool = false,
+
+    pub fn primedComplete(self: *const Constraint) bool {
+        return self.primed and !self.grammar.isDead() and self.grammar.isComplete();
+    }
+
+    pub fn reasoningBudgetDue(self: *const Constraint) bool {
+        const budget = self.reasoning_budget orelse return false;
+        return self.proto != null and self.pstate.phase != .json_body and
+            (self.pstate.recovering or self.pstate.reasoning_tokens >= budget);
+    }
+
+    /// A speculative round must leave the protocol unchanged until its serial boundary tick.
+    pub fn reasoningMtpEligible(self: *const Constraint) bool {
+        return self.proto != null and self.pstate.phase == .reasoning and
+            self.pstate.close_match == 0 and !self.pstate.invalid and
+            !self.pstate.recovering and !self.reasoningBudgetDue() and !self.primed and !self.grammar.isDead();
+    }
+
+    pub fn reasoningMtpTokenSafe(self: *const Constraint, token: u32, eos: []const u32) bool {
+        if (!self.reasoningMtpEligible() or token == 0 or isEosId(token, eos)) return false;
+        if (token >= self.token_bytes.bytes.len) return false;
+        var trial = self.pstate;
+        const suffix = rp_mod.observeProtocolToken(self.proto.?, &trial, token, self.token_bytes.bytes[token]);
+        return suffix == null and !trial.invalid and trial.phase == .reasoning and trial.close_match == 0;
+    }
+
+    pub fn reasoningMtpPrefix(self: *const Constraint, tokens: []const u32, eos: []const u32) u32 {
+        var trial = self.*;
+        for (tokens, 0..) |token, i| {
+            if (!trial.reasoningMtpTokenSafe(token, eos)) return @intCast(i);
+            _ = rp_mod.observeProtocolToken(trial.proto.?, &trial.pstate, token, trial.token_bytes.bytes[token]);
+        }
+        return @intCast(tokens.len);
+    }
 };
 
 /// A forced recovery must leave room for the whole remaining transition AND
@@ -74,6 +111,20 @@ pub const SchemaConstraint = struct {
         self.allocator.free(self.mask_buf);
         self.grammar.deinit();
         self.schema.deinit();
+    }
+
+    /// Replay exact JSON-body bytes before sampling; a rejected prefix poisons
+    /// the state so no caller can accidentally build a usable mask afterward.
+    pub fn prime(self: *SchemaConstraint, bytes: []const u8) !void {
+        if (self.constraint.proto != null and self.constraint.pstate.phase != .json_body)
+            return error.SchemaPrefixBeforeBoundary;
+        errdefer self.grammar.dead = true;
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidSchemaPrefix;
+        for (bytes) |b| {
+            if (!try self.grammar.acceptByteFast(b)) return error.InvalidSchemaPrefix;
+        }
+        self.constraint.primed = true;
+        self.constraint.pending_span = .{ .token_index = 0, .byte_offset = 0 };
     }
 
     /// Route this request through a resolved reasoning protocol. Must be

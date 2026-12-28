@@ -1,5 +1,6 @@
 //! WsBridge; WebSocket transport, body from ws request
 
+const request_phase = @import("../../../sdk/util/request_phase_trace.zig");
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
 const responses_mod = @import("model.zig");
@@ -219,6 +220,9 @@ pub fn handleResponsesWebSocket(
             try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "Request JSON nests deeper than 4096 levels");
             continue;
         }
+        stream.phase_trace = request_phase.Trace.begin(stream.io, request_phase.enabled(), msg.payload, .websocket).withSurface(.responses);
+        stream.phase_trace.emit(stream.io, .request_received, 0, 0);
+        stream.disconnect_traced = false;
         // Parse the request payload — must be {"type":"response.create", ...}
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, msg.payload, .{}) catch {
             try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "Invalid JSON in request body");

@@ -177,6 +177,7 @@ pub fn publishFirstToken(slot: *Slot) void {
 }
 
 pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32) void {
+    if (gen.takeConstraintSpan()) |span| slot.publishConstraintSpan(span.token_index, span.byte_offset);
     if (gen.mtp != null and tokens.len > 0) {
         plannerOutputClock(slot, gen);
     }
@@ -189,7 +190,9 @@ pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, to
             if (gen.mtp != null) log.debug("[mtp-publish] cancelled after round: discarded={d}\n", .{tokens.len - i});
             return;
         }
-        if (generate_mod.isEosId(t, slot.eos_token_ids)) {
+        // The constrained generator already handles EOS. A protocol's atomic
+        // closer may itself be an EOS id, but must still reach the stream.
+        if (gen.sampling.constraint == null and generate_mod.isEosId(t, slot.eos_token_ids)) {
             finishSlot(sch, slot, "stop");
             return;
         }

@@ -1,6 +1,10 @@
 //! extractResponseId, extractCompletedStatus; get/delete/compact, handleResponsesInner
 
 const auth = @import("../../http/auth.zig");
+const sendSchemaError = @import("../schema_check.zig").sendSchemaError;
+const pickPhaseStreamMode = @import("../request_options.zig").pickPhaseStreamMode;
+const requestPhaseSpecModes = @import("../request_options.zig").requestPhaseSpecModes;
+const bindSchemaReasoningBudget = @import("../../chat/reasoning/request.zig").bindSchemaReasoningBudget;
 const std = @import("std");
 const ablation = @import("../ablation.zig");
 const schema_check = @import("../schema_check.zig");
@@ -70,7 +74,6 @@ const splitConstrainedResponse = @import("../chat_completions.zig").splitConstra
 const StreamingTokenStream = @import("../chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("../request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("../request_options.zig").requestHasCompany;
-const requestSpecModes = @import("../request_options.zig").requestSpecModes;
 const pickStreamMode = @import("../request_options.zig").pickStreamMode;
 const sendResponse = @import("../../http/respond.zig").sendResponse;
 const SSE_ALLOW_HEADERS_DEFAULT = @import("../../http/respond.zig").SSE_ALLOW_HEADERS_DEFAULT;
@@ -640,7 +643,6 @@ fn handleResponsesInner(
         grammar_schema_val != null,
         active_has_tools,
         enable_thinking,
-        reasoning_budget >= 0,
         schema_proto_active,
     )) {
         .deferred => {},
@@ -740,14 +742,16 @@ fn handleResponsesInner(
                     log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
                 }
             } else |err| {
-                log.warn("[grammar] schema parse failed ({s})\n", .{@errorName(err)});
+                try sendSchemaError(allocator, stream, err, .openai);
+                return;
             }
         }
     }
 
     // The budget is enforced at decode: the server closes the thought, so this
     // surface parses a closed block like any other.
-    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget, active_has_tools);
+    bindSchemaReasoningBudget(sampling.constraint, reasoning_budget);
+    var think_bound = if (schema_proto_active) null else armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget, active_has_tools);
     defer if (think_bound) |tb| allocator.free(tb.forced);
     if (think_bound) |*tb| sampling.think_bound = tb;
     if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
@@ -904,7 +908,7 @@ fn handleResponsesInner(
     var result: request_mod.GenerationResult = undefined;
     if (is_stream) {
         // Pick speculative-decoding mode for the streaming Responses path.
-        const stream_mode = pickStreamMode(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+        const stream_mode = pickPhaseStreamMode(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.constraint, if (sampling.constraint != null) sampling.penalized() else sampling.shapesLogits(), 0, requestHasCompany());
         if (stream_mode == .pld) log.info("  pld=enabled (streaming responses, draft_len={d}, key_len={d})\n", .{ http_server.serverState().server_config.default_pld_draft_len, http_server.serverState().server_config.default_pld_key_len });
         if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d})\n", .{lm.drafter_block_size});
         if (stream_mode == .mtp) log.info("  mtp=enabled (streaming responses, depth={d})\n", .{lm.mtp_depth});
@@ -945,6 +949,7 @@ fn handleResponsesInner(
             .cache_key = cache_key,
             .client = stream.client,
             .priority = stream.priority,
+            .phase_trace = stream.phase_trace,
             .mrope_pos = slot_mrope.pos,
             .mrope_total = slot_mrope.total,
             .mrope_delta = slot_mrope.delta,
@@ -1252,7 +1257,7 @@ fn handleResponsesInner(
     } else {
         // Non-streaming Responses: `requestSpecModes` (DFlash > MTP > drafter
         // > PLD) so /v1/responses gets the same speedup as /v1/chat/completions.
-        const spec = requestSpecModes(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+        const spec = requestPhaseSpecModes(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.constraint, if (sampling.constraint != null) sampling.penalized() else sampling.shapesLogits(), 0, requestHasCompany());
         const use_mtp = spec.use_mtp or spec.use_mtp_standby;
         const use_drafter = spec.use_drafter;
         const use_pld = spec.use_pld;

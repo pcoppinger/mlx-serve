@@ -1,4 +1,8 @@
 //! Grammar constraints on generation: schema state, forced transitions and their commit.
+const Transformer = @import("../transformer.zig").Transformer;
+const SamplingParams = @import("../../../sdk/request/request.zig").SamplingParams;
+const sampleRows = @import("../sampling/lazy.zig").sampleRows;
+const io_util = @import("../../../sdk/util/io_util.zig");
 const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -54,6 +58,8 @@ pub const ConstraintRecovery = union(enum) {
 pub fn forceConstraintTransition(self: *Generator, allocator: std.mem.Allocator) !ConstraintRecovery {
     const constraint = self.sampling.constraint orelse return .refused;
     const proto = constraint.proto orelse return .refused;
+    if (self.mtp != null) try self.leaveReasoningMtp(allocator);
+    self.constraint_token_selected = false;
     std.debug.assert(!self.has_pending_token);
 
     switch (constraint.pstate.phase) {
@@ -78,10 +84,6 @@ pub fn forceConstraintTransition(self: *Generator, allocator: std.mem.Allocator)
             // Complete the opener, close it, then constrain. Fall through
             // to the shared planner below.
             log.info("[grammar] completing the generated reasoning opener before the boundary\n", .{});
-            if (self.has_pending_logits) {
-                _ = mlx.mlx_array_free(self.pending_logits);
-                self.has_pending_logits = false;
-            }
             if (!constraint.pstate.recovering) {
                 var planned: [rp_mod.MAX_TRANSITION_TOKENS]u32 = undefined;
                 const planned_len = proto.planRecovery(&constraint.pstate, &planned) orelse return .refused;
@@ -94,10 +96,6 @@ pub fn forceConstraintTransition(self: *Generator, allocator: std.mem.Allocator)
             return .{ .committed = try self.commitForcedConstraintToken(allocator, constraint) };
         },
         .reasoning, .header => {
-            if (self.has_pending_logits) {
-                _ = mlx.mlx_array_free(self.pending_logits);
-                self.has_pending_logits = false;
-            }
             if (!constraint.pstate.recovering) {
                 var planned: [rp_mod.MAX_TRANSITION_TOKENS]u32 = undefined;
                 const planned_len = proto.planRecovery(&constraint.pstate, &planned) orelse return .refused;
@@ -148,6 +146,7 @@ pub fn commitForcedConstraintToken(self: *Generator, allocator: std.mem.Allocato
         // transition so the drained sequence cannot re-trigger recovery.
         constraint.pstate.recovering = false;
         constraint.pstate.phase = .json_body;
+        constraint.grammar.allowLeadingSeparator();
         constraint.pending_span = .{ .token_index = @intCast(self.generated_ids.items.len), .byte_offset = 0 };
         self.loop_guard_start = self.generated_ids.items.len;
     }
@@ -155,7 +154,6 @@ pub fn commitForcedConstraintToken(self: *Generator, allocator: std.mem.Allocato
 }
 
 // ── tests ──
-
 
 test "forced recovery leaves room for the whole transition and one answer token" {
     try std.testing.expect(forcedBoundaryCanContinue(0, 2, 1));
@@ -219,4 +217,309 @@ test "constrained generation returns one logprob entry per token, paired with th
         }
     }
     try testing.expect(paired > 0);
+}
+
+test "schema priming resumes the token mask and admits EOS only at acceptance" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}
+    , .{});
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    const al = arena.allocator();
+    const words = [_]?[]const u8{ try al.dupe(u8, "\""), try al.dupe(u8, "}"), null };
+    var tb = try token_mask.TokenBytes.init(arena, &words, 2);
+    defer tb.deinit();
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    try sc.prime("{\"a\":");
+    _ = try token_mask.buildMask(&sc.grammar, &tb, sc.mask_buf);
+    try std.testing.expect(sc.mask_buf[0]);
+    try std.testing.expect(!sc.mask_buf[1]);
+    try std.testing.expect(!sc.mask_buf[2]);
+    try sc.prime("\"hello\"}");
+    try std.testing.expect(sc.grammar.isComplete());
+    _ = try token_mask.buildMask(&sc.grammar, &tb, sc.mask_buf);
+    try std.testing.expect(sc.mask_buf[2]);
+    try std.testing.expect(sc.constraint.primedComplete());
+}
+
+test "schema priming invalid prefixes poison the grammar without producing a mask" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}
+    , .{});
+    defer parsed.deinit();
+    for ([_][]const u8{ "{\"a\": }", "{\"a\":\"\x00", "{\"a\":\"\x01", "{\"a\":\"\xff", "{\"a\":\"\xc3" }) |prefix| {
+        const arena = std.heap.ArenaAllocator.init(a);
+        var tb = try token_mask.TokenBytes.init(arena, &.{null}, 0);
+        defer tb.deinit();
+        var sc: SchemaConstraint = undefined;
+        try sc.initFromValue(a, parsed.value, &tb);
+        defer sc.deinit();
+        try std.testing.expectError(error.InvalidSchemaPrefix, sc.prime(prefix));
+        try std.testing.expect(sc.grammar.isDead());
+        try std.testing.expectError(error.DeadGrammar, token_mask.buildMask(&sc.grammar, &tb, sc.mask_buf));
+    }
+}
+
+test "schema priming complete prefixes stop without generating or charging a token" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer parsed.deinit();
+    const arena = std.heap.ArenaAllocator.init(a);
+    var tb = try token_mask.TokenBytes.init(arena, &.{null}, 0);
+    defer tb.deinit();
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    try sc.prime("{}");
+    // This runs the actual generator's early-stop arm, before any MLX access.
+    var gen: Generator = undefined;
+    gen.sampling = .{ .constraint = &sc.constraint };
+    try std.testing.expectEqual(@as(?u32, null), try gen.nextConstrainedToken(a));
+    try std.testing.expect(gen.done);
+    try std.testing.expectEqualStrings("stop", gen.finish_reason);
+}
+
+test "schema priming is rejected before the reasoning boundary" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer parsed.deinit();
+    const arena = std.heap.ArenaAllocator.init(a);
+    var tb = try token_mask.TokenBytes.init(arena, &.{null}, 0);
+    defer tb.deinit();
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    var proto = rp_mod.Protocol.jsonOnly();
+    sc.deferWithProtocol(&proto);
+    sc.constraint.pstate.phase = .reasoning;
+    try std.testing.expectError(error.SchemaPrefixBeforeBoundary, sc.prime("{"));
+    sc.constraint.pstate.phase = .json_body;
+    try sc.prime("{");
+    try std.testing.expect(!sc.constraint.primedComplete());
+}
+
+test "phase-aware MTP stops before protocol progress and leaves the grammar untouched" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    const al = arena.allocator();
+    const text = [_][]const u8{ "", "thinking", "</think>", "</thi", "</think>{", "</think>garbage" };
+    var words: [7]?[]const u8 = undefined;
+    for (text, 0..) |word, i| words[i] = try al.dupe(u8, word);
+    words[6] = null;
+    var tb = try token_mask.TokenBytes.init(arena, &words, 6);
+    defer tb.deinit();
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    var proto = rp_mod.Protocol.jsonOnly();
+    proto.closer_atomic = 6;
+    sc.constraint.proto = &proto;
+    sc.constraint.pstate = rp_mod.State.initPromptOpened();
+    try std.testing.expect(sc.constraint.reasoningMtpEligible());
+    try std.testing.expect(sc.constraint.reasoningMtpTokenSafe(1, &.{6}));
+    for ([_]u32{ 0, 2, 3, 4, 5, 6 }) |id|
+        try std.testing.expect(!sc.constraint.reasoningMtpTokenSafe(id, &.{6}));
+    try std.testing.expectEqual(@as(u32, 2), sc.constraint.reasoningMtpPrefix(&.{ 1, 1, 4, 1 }, &.{6}));
+    sc.constraint.reasoning_budget = 2;
+    try std.testing.expect(!sc.constraint.reasoningBudgetDue());
+    try std.testing.expectEqual(@as(u32, 2), sc.constraint.reasoningMtpPrefix(&.{ 1, 1, 1, 1 }, &.{6}));
+    _ = rp_mod.observeProtocolToken(&proto, &sc.constraint.pstate, 1, text[1]);
+    try std.testing.expectEqual(@as(u32, 1), sc.constraint.reasoningMtpPrefix(&.{ 1, 1 }, &.{6}));
+    _ = rp_mod.observeProtocolToken(&proto, &sc.constraint.pstate, 1, text[1]);
+    try std.testing.expect(sc.constraint.reasoningBudgetDue());
+    try std.testing.expect(!sc.constraint.reasoningMtpEligible());
+    try std.testing.expect(!sc.grammar.isComplete());
+    try std.testing.expect(!sc.grammar.isDead());
+    try std.testing.expectEqual(rp_mod.Phase.reasoning, sc.constraint.pstate.phase);
+    sc.constraint.pstate.close_match = 1;
+    try std.testing.expect(!sc.constraint.reasoningMtpEligible());
+    sc.constraint.pstate.close_match = 0;
+    sc.constraint.pstate.recovering = true;
+    try std.testing.expect(!sc.constraint.reasoningMtpEligible());
+    sc.constraint.pstate.recovering = false;
+    sc.constraint.pstate.phase = .json_body;
+    try std.testing.expect(!sc.constraint.reasoningMtpEligible());
+}
+
+test "phase-aware MTP serial handoff consumes the selected boundary once without another draw" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\",\"additionalProperties\":false}", .{});
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    const al = arena.allocator();
+    const text = [_][]const u8{ "", "reasoning", "</think>{}", "</think>garbage", "</think>" };
+    var words: [6]?[]const u8 = undefined;
+    for (text, 0..) |word, i| words[i] = try al.dupe(u8, word);
+    words[5] = null;
+    var tb = try token_mask.TokenBytes.init(arena, &words, 5);
+    defer tb.deinit();
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    var proto = rp_mod.Protocol.jsonOnly();
+    proto.closer_span_candidates = &.{ 2, 3, 4 };
+    sc.constraint.proto = &proto;
+    sc.constraint.pstate = rp_mod.State.initPromptOpened();
+    try std.testing.expectEqual(@as(usize, 1), try rp_mod.applyReasoningMask(&proto, &sc.constraint.pstate, &sc.grammar, &tb, sc.mask_buf));
+    try std.testing.expect(sc.mask_buf[2]);
+    try std.testing.expect(!sc.mask_buf[3]);
+    var xfm: Transformer = undefined; // no forward is permitted after this one-token budget
+    var gen: Generator = .{
+        .xfm = &xfm,
+        .ctx = undefined,
+        .tok = undefined,
+        .next_token_id = 2,
+        .step = 0,
+        .max_tokens = 1,
+        .sampling = .{ .constraint = &sc.constraint, .draw = 7 },
+        .prompt_tokens = 0,
+        .completion_tokens = 0,
+        .finish_reason = "length",
+        .done = false,
+        .eos_token_ids = &.{5},
+        .generated_ids = .empty,
+        .timeout_ns = 0,
+        .timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io()),
+        .pending_logits = mlx.mlx_array_new(),
+        .has_pending_logits = true,
+        .constraint_token_selected = true,
+    };
+    defer gen.generated_ids.deinit(a);
+    const block = (try gen.nextMtp(a)).?;
+    defer a.free(block.tokens);
+    try std.testing.expectEqualSlices(u32, &.{2}, block.tokens);
+    try std.testing.expectEqual(@as(usize, 7), gen.sampling.draw);
+    try std.testing.expectEqual(@as(u32, 1), gen.completion_tokens);
+    try std.testing.expectEqualSlices(u32, &.{2}, gen.generated_ids.items);
+    try std.testing.expect(sc.grammar.isComplete());
+    try std.testing.expect(gen.mtp_head_released);
+    try std.testing.expect(!gen.constraint_token_selected);
+    const span = gen.takeConstraintSpan().?;
+    try std.testing.expectEqual(@as(u32, 0), span.token_index);
+    try std.testing.expectEqual(@as(u32, 8), span.byte_offset);
+    try std.testing.expect((try gen.nextMtp(a)) == null);
+}
+
+test "phase-aware batched reasoning isolates schemas and retains each raw handoff row" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var arena = std.heap.ArenaAllocator.init(a);
+    const al = arena.allocator();
+    const text = [_][]const u8{ "", "reasoning", "</think>{}", "</think>[]", "</think>garbage" };
+    var words: [6]?[]const u8 = undefined;
+    for (text, 0..) |word, i| words[i] = try al.dupe(u8, word);
+    words[5] = null;
+    var tb = try token_mask.TokenBytes.init(arena, &words, 5);
+    defer tb.deinit();
+    var proto = rp_mod.Protocol.jsonOnly();
+    proto.closer_span_candidates = &.{ 2, 3, 4 };
+    var xfm: Transformer = undefined;
+    xfm.s = s;
+    const scores = [_]f32{ -100, -100, 100, 100, 1000, -100 };
+    const raw = mlx.mlx_array_new_data(&scores, &[_]c_int{ 1, 1, 6 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(raw);
+    for ([_][]const u8{ "object", "array" }, 0..) |kind, i| {
+        const schema = try std.fmt.allocPrint(a, "{{\"type\":\"{s}\"}}", .{kind});
+        defer a.free(schema);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, schema, .{});
+        defer parsed.deinit();
+        var sc: SchemaConstraint = undefined;
+        try sc.initFromValue(a, parsed.value, &tb);
+        defer sc.deinit();
+        sc.constraint.proto = &proto;
+        sc.constraint.pstate = rp_mod.State.initPromptOpened();
+        var gen: Generator = .{
+            .xfm = &xfm,
+            .ctx = undefined,
+            .tok = undefined,
+            .next_token_id = 1,
+            .step = 0,
+            .max_tokens = 2,
+            .sampling = .{ .constraint = &sc.constraint, .temperature = 0 },
+            .prompt_tokens = 0,
+            .completion_tokens = 0,
+            .finish_reason = "length",
+            .done = false,
+            .eos_token_ids = &.{5},
+            .generated_ids = .empty,
+            .timeout_ns = 0,
+            .timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io()),
+            .pending_logits = mlx.mlx_array_new(),
+            .has_pending_logits = true,
+            .constraint_token_selected = true,
+        };
+        defer gen.generated_ids.deinit(a);
+        try std.testing.expect(gen.reasoningBatchReady());
+        const row = try gen.reasoningBatchRow(a, raw);
+        defer _ = mlx.mlx_array_free(row);
+        var id: [1]i32 = undefined;
+        var params = [_]SamplingParams{gen.sampling};
+        try sampleRows(&id, &.{row}, &params, s);
+        gen.sampling.draw = params[0].draw;
+        try std.testing.expectEqual(@as(i32, @intCast(2 + i)), id[0]);
+        try mlx.check(mlx.mlx_array_eval(gen.pending_logits));
+        try std.testing.expectEqual(@as(f32, 1000), mlx.mlx_array_data_float32(gen.pending_logits).?[4]);
+        try std.testing.expect(!sc.grammar.isComplete());
+        try gen.generated_ids.append(a, 1);
+        gen.advanceStep(1);
+        gen.next_token_id = @intCast(id[0]);
+        try std.testing.expect(!gen.reasoningBatchReady());
+        const draw = gen.sampling.draw;
+        const block = (try gen.nextMtp(a)).?;
+        defer a.free(block.tokens);
+        try std.testing.expectEqual(draw, gen.sampling.draw);
+        try std.testing.expect(sc.grammar.isComplete());
+        try std.testing.expectEqual(@as(u32, 2), gen.completion_tokens);
+    }
+}
+
+test "refused reasoning boundary retains logits for the next sample" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    const al = arena.allocator();
+    var words: [2]?[]const u8 = .{ try al.dupe(u8, "thinking"), null };
+    var tb = try token_mask.TokenBytes.init(arena, &words, 1);
+    defer tb.deinit();
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    var proto = rp_mod.Protocol.jsonOnly();
+    proto.closer_atomic = 1;
+    sc.constraint.proto = &proto;
+    sc.constraint.pstate = rp_mod.State.initPromptOpened();
+    var xfm: Transformer = undefined; // refused transitions must not forward
+    var gen: Generator = .{
+        .xfm = &xfm,
+        .ctx = undefined,
+        .tok = undefined,
+        .next_token_id = 0,
+        .step = 0,
+        .max_tokens = 1,
+        .sampling = .{ .constraint = &sc.constraint },
+        .prompt_tokens = 0,
+        .completion_tokens = 0,
+        .finish_reason = "length",
+        .done = false,
+        .eos_token_ids = &.{1},
+        .generated_ids = .empty,
+        .timeout_ns = 0,
+        .timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io()),
+        .pending_logits = mlx.mlx_array_new(),
+        .has_pending_logits = true,
+    };
+    defer if (gen.has_pending_logits) {
+        _ = mlx.mlx_array_free(gen.pending_logits);
+    };
+    try std.testing.expectEqual(Generator.ConstraintRecovery.refused, try gen.forceConstraintTransition(a));
+    try std.testing.expect(gen.has_pending_logits);
+    try std.testing.expect(!sc.constraint.pstate.recovering);
 }

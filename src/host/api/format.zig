@@ -85,10 +85,11 @@ pub fn cachedFormatChat(
     continue_final: bool,
 ) ![]u32 {
     const cache_ptr: ?*tokenize_cache_mod.TokenizeCache = if (lm.tokenize_cache) |*tc| tc else null;
-    const key_opt: ?u64 = if (cache_ptr != null)
+    const base_key = if (cache_ptr != null)
         tokenize_cache_mod.TokenizeCache.keyFor(messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.chat_template_kwargs)
     else
         null;
+    const key_opt = if (base_key) |key| tokenize_cache_mod.TokenizeCache.continuationKey(key, chat_config.exact_continuation) else null;
     if (cache_ptr) |cache| if (key_opt) |key| {
         if (try cache.get(io, key, allocator)) |cached| return cached;
     };

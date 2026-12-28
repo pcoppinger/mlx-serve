@@ -31,6 +31,109 @@ const Array = mlx.mlx_array;
 
 const H = 256;
 
+test "phase-aware MTP: a real hybrid verify rolls back before a closer and consumes it without another draw" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const rp = @import("../../sdk/grammar/protocol.zig");
+    const tm = @import("../../sdk/grammar/token_mask.zig");
+    const constraints = @import("../../sdk/grammar/constraint.zig");
+    const SamplingParams = @import("../../sdk/request/request.zig").SamplingParams;
+    const clock = @import("../../sdk/util/io_util.zig");
+    depth_bounds.active = .{ .min = 2, .max = 2 };
+    defer depth_bounds.active = .{};
+    for ([_]SamplingParams{ .{ .temperature = 0 }, .{ .temperature = 1, .seed = 7 } }) |sampling| {
+        var pk = fixture.Pack.init(0x47a1);
+        defer pk.deinit();
+        try pack.writePack(&pk, false, true, 8);
+        var pair: served_test.Pair = undefined;
+        try pair.openWith(&qwen3_5.table, &pk, pack.config(false, true, 8), &noCapture, .{});
+        defer pair.close();
+        try writeHead(pair.dir, .{});
+        var heads = try Heads.open(&pair);
+        defer heads.deinit();
+        const vocab = pair.cfg.vocab_size;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+        defer parsed.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        const words = try arena.allocator().alloc(?[]const u8, vocab + 1);
+        for (words[0..vocab]) |*word| word.* = "r";
+        words[vocab] = null;
+        var token_bytes = try tm.TokenBytes.init(arena, words, vocab);
+        defer token_bytes.deinit();
+        var schema: constraints.SchemaConstraint = undefined;
+        try schema.initFromValue(a, parsed.value, &token_bytes);
+        defer schema.deinit();
+        var protocol = rp.Protocol.jsonOnly();
+        protocol.closer_atomic = vocab;
+        schema.constraint.proto = &protocol;
+        schema.constraint.pstate = rp.State.initPromptOpened();
+        const suppress = try a.alloc(bool, vocab);
+        defer a.free(suppress);
+        @memset(suppress, false);
+        suppress[0] = true;
+        const suppress_array = mlx.mlx_array_new_data(suppress.ptr, &[_]c_int{@intCast(vocab)}, 1, .bool_);
+        defer _ = mlx.mlx_array_free(suppress_array);
+        var params = sampling;
+        params.suppress_mask = suppress_array;
+        params.constraint = &schema.constraint;
+        var tokenizer: Tokenizer = undefined;
+        const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+        var gen = try Generator.initWithOptions(io, a, &pair.xfm, &tokenizer, &prompt, 32, params, &.{}, .{
+            .mtp_enabled = true,
+            .mtp = heads.refs()[0],
+            .model_has_mtp = true,
+            .mtp_depth = 2,
+        });
+        defer gen.deinit(a);
+        const block = if (sampling.temperature == 0) blk: {
+            var chain = try gen.mtpChainInit(a, gen.mtpRoundPlan(), gen.next_token_id);
+            try gen.mtpChainBuild(&chain, 0, chain.m);
+            const marker: i32 = if (chain.t1 == 1) 2 else 1;
+            _ = mlx.mlx_array_free(chain.draft_arrs[0]);
+            chain.draft_arrs[0] = mlx.mlx_array_new_data(&marker, &[_]c_int{1}, 1, .int32);
+            var round = try gen.mtpRoundAfterChain(a, chain, false, undefined, clock.Stopwatch.init(io));
+            defer round.deinit(a);
+            try gen.mtpRoundVerify(&round);
+            const scores = try a.alloc(f32, (1 + round.chain.m) * vocab);
+            defer a.free(scores);
+            @memset(scores, -1000);
+            for (round.chain.draft_arrs[0..round.chain.m], 0..) |array, i| {
+                try mlx.check(mlx.mlx_array_eval(array));
+                var id: i32 = 0;
+                try mlx.check(mlx.mlx_array_item_int32(&id, array));
+                scores[i * vocab + @as(usize, @intCast(id))] = 1000;
+            }
+            scores[round.chain.m * vocab + round.chain.t1] = 1000;
+            _ = mlx.mlx_array_free(round.verify_logits);
+            round.verify_logits = mlx.mlx_array_new_data(scores.ptr, &[_]c_int{ 1, @intCast(1 + round.chain.m), @intCast(vocab) }, 3, .float32);
+            protocol.closer_atomic = @intCast(marker);
+            const result = (try gen.mtpRoundFinish(a, &round)).?;
+            try testing.expectEqualSlices(u32, &.{round.chain.t1}, result.tokens);
+            try testing.expectEqual(@as(u32, @intCast(marker)), gen.next_token_id);
+            break :blk result;
+        } else (try gen.nextMtp(a)).?;
+        a.free(block.tokens);
+        try testing.expect(gen.mtp_attempted > 0);
+        try testing.expectEqual(rp.Phase.reasoning, schema.constraint.pstate.phase);
+        try testing.expectEqual(prompt.len + gen.generated_ids.items.len, gen.ctx.moe_seq_offset.*);
+        const boundary = gen.next_token_id;
+        const draw = gen.sampling.draw;
+        const before = gen.completion_tokens;
+        protocol.closer_atomic = boundary;
+        const close = (try gen.nextMtp(a)).?;
+        defer a.free(close.tokens);
+        try testing.expectEqualSlices(u32, &.{boundary}, close.tokens);
+        try testing.expectEqual(draw, gen.sampling.draw);
+        try testing.expectEqual(before + 1, gen.completion_tokens);
+        try testing.expectEqual(prompt.len + gen.generated_ids.items.len, gen.ctx.moe_seq_offset.*);
+        try testing.expectEqual(rp.Phase.json_body, schema.constraint.pstate.phase);
+        try testing.expect(gen.mtp_head_released);
+        try testing.expect(gen.has_pending_logits);
+        try testing.expect(!gen.constraint_token_selected);
+    }
+}
+
 /// A head's geometry: the trunk's width, its attention heads (hd 256) and the MLP width.
 pub const Geo = struct { hidden: usize = H, heads: usize = 4, kv_heads: usize = 2, inter: usize = 512 };
 
@@ -168,7 +271,7 @@ test "qwen3_5 MTP head: a head routing over more experts than a pruned trunk siz
     try testing.expectEqual(@as(c_int, 16), loaded.head.?.moe.?.experts);
 }
 
-pub fn expectHead(table:*const @import("../../abi/plugin.zig").ModelTable, pk: *fixture.Pack, json: []const u8, comptime moe: bool, comptime tape: []const u8) !void {
+pub fn expectHead(table: *const @import("../../abi/plugin.zig").ModelTable, pk: *fixture.Pack, json: []const u8, comptime moe: bool, comptime tape: []const u8) !void {
     return expectHeadAt(table, pk, json, moe, .{}, "qwen3_5", tape);
 }
 
@@ -282,7 +385,7 @@ test "qwen3_5 MTP head: the measured-cost fingerprint, trunk projections and pro
     defer heads.deinit();
     const served = heads.served;
     try testing.expectEqual(@as(?mtp_mod.HeadFingerprint, .{ .bits = 4, .group_size = 64 }), served.fingerprint);
-    const got = [_]u32{ @intFromEnum(served.m5NaxCostProfile(&p.xfm)), @intFromBool(served.draft_head != null), @intFromBool(served.rerank_coarse != null), @intFromBool(p.xfm.mtp_uniform_affine_trunk), @intFromBool(p.xfm.mtp_oqe_affine_trunk) };
+    const got = [_]u32{ @backingInt(served.m5NaxCostProfile(&p.xfm)), @intFromBool(served.draft_head != null), @intFromBool(served.rerank_coarse != null), @intFromBool(p.xfm.mtp_uniform_affine_trunk), @intFromBool(p.xfm.mtp_oqe_affine_trunk) };
     try p.oracle.stream(&got);
     try p.oracle.done();
 }

@@ -1,6 +1,8 @@
 //! completion prompt parsing, echo, n; handleCompletions, non/streaming completion
 
 const auth = @import("../http/auth.zig");
+const pickPhaseStreamMode = @import("request_options.zig").pickPhaseStreamMode;
+const requestPhaseSpecModes = @import("request_options.zig").requestPhaseSpecModes;
 const std = @import("std");
 const ablation = @import("ablation.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
@@ -55,7 +57,6 @@ const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const StreamingTokenStream = @import("chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
-const requestSpecModes = @import("request_options.zig").requestSpecModes;
 const pickStreamMode = @import("request_options.zig").pickStreamMode;
 const StreamLogprobs = @import("logprobs.zig").StreamLogprobs;
 const sendResponse = @import("../http/respond.zig").sendResponse;
@@ -433,7 +434,7 @@ fn handleNonStreamingCompletion(
     // Spec dispatch: `requestSpecModes` (DFlash > MTP > drafter > PLD).
     // logprobs needs every step's own distribution, so it disables speculation
     // here exactly as it does on chat.
-    const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
+    const spec = requestPhaseSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.constraint, if (sampling.constraint != null) sampling.penalized() else sampling.shapesLogits(), logprobs_n, requestHasCompany());
     const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
@@ -537,7 +538,7 @@ fn handleStreamingCompletion(
     const created_ts = nowSecs(stream.io);
     var timer = Stopwatch.init(stream.io);
 
-    const stream_mode = pickStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
+    const stream_mode = pickPhaseStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.constraint, if (sampling.constraint != null) sampling.penalized() else sampling.shapesLogits(), logprobs_n, requestHasCompany());
     if (stream_mode == .pld) log.info("  pld=enabled (streaming, draft_len={d}, key_len={d})\n", .{ http_server.serverState().server_config.default_pld_draft_len, http_server.serverState().server_config.default_pld_key_len });
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d})\n", .{lm.drafter_block_size});
     if (stream_mode == .mtp) log.info("  mtp=enabled (streaming, depth={d})\n", .{lm.mtp_depth});

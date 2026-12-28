@@ -1,4 +1,6 @@
 //! Generator.mtpRoundFinish: committing an MTP round.
+const rp_mod = @import("../../../../sdk/grammar/protocol.zig");
+const applyGrammarMask = @import("../../sampling/sampler.zig").applyGrammarMask;
 const std = @import("std");
 const mlx = @import("../../../../mlx/ffi.zig");
 const transformer_mod = @import("../../transformer.zig");
@@ -82,6 +84,21 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     var verify_logits = st.verify_logits;
     st.verify_logits = .{ .ctx = null };
     errdefer _ = mlx.mlx_array_free(verify_logits);
+    // Retain the original target row for an exact, already-selected serial handoff.
+    var reasoning_logits: mlx.mlx_array = .{ .ctx = null };
+    defer if (reasoning_logits.ctx != null) {
+        _ = mlx.mlx_array_free(reasoning_logits);
+    };
+    if (self.sampling.constraint) |c| {
+        if (st.accept_p.ctx != null or st.verify_argmax.present()) return error.SpecDecodeUnsupported;
+        try mlx.check(mlx.mlx_array_set(&reasoning_logits, verify_logits));
+        if (try rp_mod.applyReasoningMask(c.proto.?, &c.pstate, c.grammar, c.token_bytes, c.mask_buf) > 0) {
+            var masked: mlx.mlx_array = .{ .ctx = null };
+            try applyGrammarMask(allocator, &masked, verify_logits, c.mask_buf, s);
+            _ = mlx.mlx_array_free(verify_logits);
+            verify_logits = masked;
+        }
+    }
     var new_hidden = st.new_hidden;
     st.new_hidden = .{ .ctx = null };
     errdefer _ = mlx.mlx_array_free(new_hidden);
@@ -344,7 +361,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         self.mtp_cache.?.truncate(mtp_off0, s) catch {};
     };
     const stochastic_lazy_ok = stochastic and corr_batch.ctx != null and accept_defer_vec.ctx == null and self.acceptPrefixFor(chain.lookup) == mtp_acceptance.exactPrefix;
-    if (mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic or stochastic_lazy_ok, group_argmax or prepared))) {
+    if (self.sampling.constraint == null and mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic or stochastic_lazy_ok, group_argmax or prepared))) {
         const lazy_lap = SubLap.start(tracing, self.timer.io);
         lazy_planned = true;
         lazy = if (stochastic)
@@ -416,9 +433,17 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         greedy_raw = mtpGreedyPrefix(try verify_argmax.ids(st.verify_len), drafts[0..m]);
     }
 
+    const natural_accepted = accepted;
+    if (self.sampling.constraint) |c| {
+        var trial = c.*;
+        _ = rp_mod.observeProtocolToken(trial.proto.?, &trial.pstate, t1, trial.token_bytes.bytes[t1]);
+        accepted = trial.reasoningMtpPrefix(drafts[0..accepted], self.eos_token_ids);
+    }
     const rb = mtpRoundBoundary(self, t1, drafts, accepted, observed_limit);
     accepted = rb.accepted;
-    const boundary_token = rb.boundary_token;
+    const boundary_token = rb.boundary_token orelse
+        if (accepted < natural_accepted) drafts[accepted] else null;
+    const planner_observed_limit = if (boundary_token != null) accepted else rb.observed_limit;
     // t1 sits at generated index G, the kept drafts after it, the pending
     // token next: the serial sampler's next draw is the one after that.
     if (self.mtp_serial_accept) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
@@ -443,6 +468,20 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             break :blk greedy_next_pending;
         }
     };
+
+    if (self.sampling.constraint != null) {
+        const shape = mlx.getShape(reasoning_logits);
+        var row = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(row);
+        const start = [_]c_int{ 0, @intCast(accepted), 0 };
+        const stop = [_]c_int{ 1, @intCast(accepted + 1), shape[2] };
+        const strides = [_]c_int{ 1, 1, 1 };
+        try mlx.check(mlx.mlx_slice(&row, reasoning_logits, &start, 3, &stop, 3, &strides, 3, s));
+        if (self.has_pending_logits) _ = mlx.mlx_array_free(self.pending_logits);
+        self.pending_logits = row;
+        self.has_pending_logits = true;
+        self.constraint_token_selected = true;
+    }
 
     if (tracing) {
         self.mtp_trace.add(.eval, ph.read());
@@ -545,6 +584,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         self.mtpRoundAcceptObserve(chain.lookup, m, m);
         self.next_token_id = next_pending;
         self.advanceStep(1 + m);
+        self.observeReasoningMtp(tokens);
 
         if (!chain.lookup) {
             self.mtpPlannerObserve(observed_limit, m);
@@ -651,9 +691,10 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     self.mtpRoundAcceptObserve(chain.lookup, if (boundary_token != null) accepted else m, accepted);
     self.next_token_id = next_pending;
     self.advanceStep(1 + accepted);
+    self.observeReasoningMtp(tokens);
 
     if (!chain.lookup) {
-        self.mtpPlannerObserve(rb.observed_limit, accepted);
+        self.mtpPlannerObserve(planner_observed_limit, accepted);
         if (!group_planner.enabled() or self.mtp_planner_width == null) {
             self.updateMtpEvRound(if (boundary_token != null) accepted else m, accepted);
         }

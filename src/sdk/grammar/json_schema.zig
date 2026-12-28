@@ -3,6 +3,7 @@
 //! Supports the "common" subset:
 //!   * type (single string or array, incl. null/integer/number/string/boolean/object/array)
 //!   * properties / required / additionalProperties
+//!   * minProperties / maxProperties
 //!   * items (homogeneous array)
 //!   * anyOf / oneOf (treated identically for grammar purposes)
 //!   * enum / const (treated as a 1-element enum)
@@ -62,6 +63,10 @@ pub const Node = struct {
     // object
     obj_properties: []const Property = &.{}, // sorted alphabetically by name
     obj_additional: bool = false,
+    obj_min_properties: ?u32 = null,
+    obj_max_properties: ?u32 = null,
+    obj_required_mask: u64 = 0,
+    obj_optional_mask: u64 = 0,
 
     // enum / const
     enum_values: []const EnumValue = &.{},
@@ -285,18 +290,35 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
         var additional: bool = false;
         if (obj.get("additionalProperties")) |ap| {
             if (ap == .bool) additional = ap.bool
-            // `additionalProperties: <schema>` would constrain extra keys; we don't
-            // model that yet, so treat any non-bool form as "allow any extra".
+                // `additionalProperties: <schema>` would constrain extra keys; we don't
+                // model that yet, so treat any non-bool form as "allow any extra".
             else additional = true;
         }
         const props = if (obj.get("properties")) |pv|
             try parseProperties(ctx, pv, obj.get("required"))
         else
             &[_]Property{};
+        const min = try readPropertyBound(obj, "minProperties");
+        const max = try readPropertyBound(obj, "maxProperties");
+        if (min != null and max != null and min.? > max.?) return error.InvalidSchema;
+        if (!additional and min != null and min.? > props.len) return error.InvalidSchema;
+        // Property matching uses a 64-bit seen set; bounded objects must fit it.
+        if ((min != null or max != null) and props.len > 64) return error.UnsupportedConstruct;
+        var required_mask: u64 = 0;
+        var optional_mask: u64 = 0;
+        for (props[0..@min(props.len, 64)], 0..) |prop, i| {
+            const bit = @as(u64, 1) << @intCast(i);
+            if (prop.required) required_mask |= bit else optional_mask |= bit;
+        }
+        if (max) |limit| if (@popCount(required_mask) > limit) return error.InvalidSchema;
         node.* = .{
             .kind = .object,
             .obj_properties = props,
             .obj_additional = additional,
+            .obj_min_properties = min,
+            .obj_max_properties = max,
+            .obj_required_mask = required_mask,
+            .obj_optional_mask = optional_mask,
         };
     } else {
         return error.UnsupportedConstruct;
@@ -432,6 +454,15 @@ fn readU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
     return switch (v) {
         .integer => |i| if (i < 0) null else @intCast(i),
         else => null,
+    };
+}
+
+fn readPropertyBound(obj: std.json.ObjectMap, key: []const u8) ParseError!?u32 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @intCast(i) else error.InvalidSchema,
+        .float => |f| if (std.math.isFinite(f) and f >= 0 and f <= std.math.maxInt(u32) and @trunc(f) == f) @intFromFloat(f) else error.InvalidSchema,
+        else => error.InvalidSchema,
     };
 }
 
@@ -632,7 +663,6 @@ test "$ref resolves through $defs and definitions; a recursive ref points back a
     try testing.expectEqual(Kind.integer, props[1].schema.kind);
     try testing.expectEqual(Kind.any, props[2].schema.kind);
     try testing.expectEqual(s.root, props[3].schema);
-
 }
 
 test "a $ref pointer reads ~0 and ~1 and keeps any other ~ literally" {
@@ -653,4 +683,30 @@ test "a $ref chain that never reaches a schema relaxes to any" {
     );
     defer s.deinit();
     try testing.expectEqual(Kind.any, s.root.kind);
+}
+
+test "object cardinality rejects invalid bounds and impossible closed schemas" {
+    const cases = [_][]const u8{
+        \\{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"maxProperties":1}
+        ,
+        \\{"type":"object","additionalProperties":true,"minProperties":2,"maxProperties":1}
+        ,
+        \\{"type":"object","properties":{"a":{"type":"integer"}},"minProperties":2,"additionalProperties":false}
+        ,
+        \\{"type":"object","minProperties":-1}
+        ,
+        \\{"type":"object","maxProperties":"1"}
+        ,
+        \\{"type":"object","maxProperties":4294967296}
+        ,
+    };
+    for (cases) |src| {
+        if (parseStr(testing.allocator, src)) |parsed| {
+            var schema = parsed;
+            schema.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.InvalidSchema, err);
+        }
+    }
 }

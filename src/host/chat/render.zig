@@ -1,5 +1,6 @@
 //! Jinja chat template rendering, the template probes, and the fallback message shaping.
 
+const exactContinuationPrefill = @import("continuation.zig").exactContinuationPrefill;
 const std = @import("std");
 const env = @import("../../env.zig");
 const template = @import("template/template.zig");
@@ -43,7 +44,10 @@ pub fn renderChatTemplate(
     // fallback synthesis, muse's reasoning drop) sees exactly the message list
     // an ordinary turn would have. The template must open the assistant turn
     // once, which it only does when the trailing assistant is not in `messages`.
-    const prefill = continuationPrefill(messages, continue_final);
+    const prefill = if (chat_config.exact_continuation)
+        exactContinuationPrefill(messages, continue_final)
+    else
+        continuationPrefill(messages, continue_final);
     const msgs = if (prefill != null) messages[0 .. messages.len - 1] else messages;
 
     if (chat_config.chat_template.len == 0) {
@@ -2510,4 +2514,24 @@ test "renderChatTemplate: floats render like Python, shortest round-trip with to
     const out = try renderChatTemplate(testing.allocator, &messages, &cfg, "[{\"x\":47.3769181,\"y\":1.0,\"z\":123456789.5,\"w\":1e-7}]", null, false, null, false);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("47.3769181|1.0|123456789.5|1e-07|47.3769181|1e-07", out);
+}
+
+test "schema priming renderer preserves exact bytes in a single open assistant turn" {
+    const a = testing.allocator;
+    const tpl = "{%- for message in messages -%}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>{%- endif -%}";
+    var config = ChatConfig{ .chat_template = tpl, .bos_token = "", .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .exact_continuation = true };
+    const prefix = "{\"a\":\"space ";
+    const messages = [_]Message{ .{ .role = "user", .content = "JSON" }, .{ .role = "assistant", .content = prefix } };
+    const rendered = try renderChatTemplate(a, &messages, &config, null, null, false, null, true);
+    defer a.free(rendered);
+    try testing.expect(std.mem.endsWith(u8, rendered, "<think></think>" ++ prefix));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "<|im_start|>assistant"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, prefix));
+    // Continuation extends the original rendered prompt, preserving the
+    // common prefix the hot cache matches (BPE may retokenize its last token).
+    const original = try renderChatTemplate(a, messages[0..1], &config, null, null, false, null, false);
+    defer a.free(original);
+    const expected = try std.mem.concat(a, u8, &.{ original, prefix });
+    defer a.free(expected);
+    try testing.expectEqualStrings(expected, rendered);
 }

@@ -303,3 +303,6 @@ Kernels + numerics:
 - **On CUDA a prefill never materializes a whole expert bank**: a bf16 copy of a 12.9 GB model's bank pushes a 16 GB card into managed-memory paging (9 GB/s, 540k page faults a 4k prompt); `cuda/gather_mma.cu` decodes tiles in place. Check `um_total_sum` in nsys when prefill rates scatter.
 - **`gather_mma`'s tile rows come from `cuda.mmaTileRows` (16/32/64 by pairs per expert) and `runStarts` must be built with the SAME value**: the kernel finds a tile's run by `tiles`/`offs`, so a mismatch reads another expert's rows with no error.
 - **An engine that reserves its context up front gets only a per-model `ctx_size`** (`engine_load.openContext`): the app always launches `--ctx-size 1048576`, and Sushi opened at it gave a quarter of its expert cache to context.
+
+- **Constrained MTP accelerates exact, stable reasoning only**: cap accepted drafts before protocol progress; retain the selected boundary token and its raw logits for a one-draw serial handoff. JSON, recovery, priming, logprobs and lossy acceptance stay serial.
+- **Constraint failures belong to one request**: empty/dead masks fail closed; a capped string cannot start an escape and a capped array cannot start another item. Guards cover grammar, token masks and the serial scheduler tick.

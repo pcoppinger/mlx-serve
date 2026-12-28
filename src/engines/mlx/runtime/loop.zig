@@ -214,6 +214,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             }
         }
         recordSlotCleanup(sch.metrics, s);
+        s.phase_trace.emit(sch.io, .terminal_record_attempted, 0, 0);
         // Second slot-end path (a decode-phase cancel never reaches finishSlot); the
         // record must not outlive the bytes `s.deinit()` frees.
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");

@@ -1,5 +1,10 @@
 //! continuation, joined text, cache key, echoModelName
 
+const rp_mod = @import("../../sdk/grammar/protocol.zig");
+const maxRequestBytesFor = @import("../http/router.zig").maxRequestBytesFor;
+const splitConstrainedResponse = @import("chat_completions.zig").splitConstrainedResponse;
+const formatChatUsage = @import("format.zig").formatChatUsage;
+const request_mod = @import("../../sdk/request/request.zig");
 const std = @import("std");
 const chat_mod = @import("../chat/chat.zig");
 const testing = std.testing;
@@ -42,6 +47,53 @@ pub fn continuationRejectReason(embedded_engine: bool) ?[]const u8 {
             "end of your prompt instead.";
     }
     return null;
+}
+
+pub fn schemaContinuationRequested(root: std.json.ObjectMap) bool {
+    const flag = root.get("continue_final_message") orelse return false;
+    if (flag != .bool or !flag.bool) return false;
+    const rf = root.get("response_format") orelse return false;
+    if (rf != .object) return false;
+    const kind = rf.object.get("type") orelse return false;
+    return kind == .string and std.mem.eql(u8, kind.string, "json_schema");
+}
+
+/// Validate the wire's last message before history filtering can drop it.
+pub fn schemaContinuationPrefix(root: std.json.ObjectMap) ?[]const u8 {
+    const messages = root.get("messages") orelse return null;
+    if (messages != .array or messages.array.items.len == 0) return null;
+    const last = messages.array.items[messages.array.items.len - 1];
+    if (last != .object) return null;
+    const role = last.object.get("role") orelse return null;
+    if (role != .string or !std.mem.eql(u8, role.string, "assistant")) return null;
+    const content = last.object.get("content") orelse return null;
+    if (content != .string or content.string.len == 0) return null;
+    if (last.object.get("tool_calls")) |calls| {
+        if (calls != .null and (calls != .array or calls.array.items.len != 0)) return null;
+    }
+    return content.string;
+}
+
+pub fn schemaContinuationRejectReason(has_tools: bool, thinking: bool, mlx_engine: bool, stops: usize) ?[]const u8 {
+    if (has_tools) return "JSON schema continuation cannot be combined with tools; its token mask must remain active";
+    if (thinking) return "JSON schema continuation requires thinking disabled: the prefix must already be in the JSON body, not before the reasoning boundary";
+    if (!mlx_engine) return "JSON schema continuation requires the MLX grammar-constrained engine";
+    if (stops != 0) return "JSON schema continuation cannot use custom stop strings that could cut an incomplete value";
+    return null;
+}
+
+pub fn schemaContinuationFinishReason(sampling: request_mod.SamplingParams, reason: []const u8) ![]const u8 {
+    const c = sampling.constraint orelse return reason;
+    if (!c.primed) return reason;
+    if (c.primedComplete() and (std.mem.eql(u8, reason, "stop") or std.mem.eql(u8, reason, "length"))) return "stop";
+    if (std.mem.eql(u8, reason, "stop")) return error.InvalidGrammarToken;
+    return reason;
+}
+
+pub fn schemaContinuationTrimStart(sampling: request_mod.SamplingParams, start: ?usize) ?usize {
+    // Grammar state describes all emitted bytes; trimming would invalidate it.
+    if (sampling.constraint) |c| if (c.primed) return null;
+    return start;
 }
 
 const JoinedText = struct { text: []const u8, owned: bool };
@@ -254,4 +306,116 @@ test "echoModelName: a client model name the templates cannot splice falls back 
         defer parsed.deinit();
         try std.testing.expectEqualStrings(case.want, echoModelName(parsed.value.object, "qwen3"));
     }
+}
+
+test "schema priming admission rejects tools reasoning unsupported engines and custom stops" {
+    try std.testing.expect(schemaContinuationRejectReason(true, false, true, 0) != null);
+    try std.testing.expect(schemaContinuationRejectReason(false, true, true, 0) != null);
+    try std.testing.expect(schemaContinuationRejectReason(false, false, false, 0) != null);
+    try std.testing.expect(schemaContinuationRejectReason(false, false, true, 1) != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), schemaContinuationRejectReason(false, false, true, 0));
+}
+
+test "schema priming request cap admits a one MiB partial JSON and its envelope" {
+    try std.testing.expect(maxRequestBytesFor("/v1/chat/completions") >= 2 * 1024 * 1024);
+}
+
+test "schema priming wire requires the explicit continuation flag" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"continue_final_message":true,"response_format":{"type":"json_schema"}}
+        ,
+        \\{"response_format":{"type":"json_schema"}}
+        ,
+        \\{"continue_final_message":false,"response_format":{"type":"json_schema"}}
+        ,
+        \\{"continue_final_message":true,"response_format":{"type":"text"}}
+        ,
+    }, 0..) |body, i| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(i == 0, schemaContinuationRequested(parsed.value.object));
+    }
+}
+
+test "schema priming uses only the raw final assistant text without filtering history" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"messages":[{"role":"assistant","content":"{"}]}
+        ,
+        \\{"messages":[{"role":"assistant","content":"{"},{"role":"assistant","content":""}]}
+        ,
+        \\{"messages":[{"role":"assistant","content":"{"},{"role":"user","content":""}]}
+        ,
+        \\{"messages":[{"role":"assistant","content":[{"type":"text","text":"{"}]}]}
+        ,
+        \\{"messages":[{"role":"assistant","content":"{","tool_calls":[{}]}]}
+        ,
+    }, 0..) |body, i| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const prefix = schemaContinuationPrefix(parsed.value.object);
+        if (i == 0) try std.testing.expectEqualStrings("{", prefix.?) else try std.testing.expect(prefix == null);
+    }
+}
+
+test "schema priming incomplete stops fail closed and repeated caps remain length" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer parsed.deinit();
+    const tm = @import("../../sdk/grammar/token_mask.zig");
+    const arena = std.heap.ArenaAllocator.init(a);
+    var tb = try tm.TokenBytes.init(arena, &.{null}, 0);
+    defer tb.deinit();
+    var sc: request_mod.SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    try sc.prime("{");
+    const sampling = request_mod.SamplingParams{ .constraint = &sc.constraint };
+    try std.testing.expectEqualStrings("length", try schemaContinuationFinishReason(sampling, "length"));
+    try std.testing.expectError(error.InvalidGrammarToken, schemaContinuationFinishReason(sampling, "stop"));
+    try sc.prime("}");
+    try std.testing.expectEqualStrings("stop", try schemaContinuationFinishReason(sampling, "length"));
+    try std.testing.expectEqualStrings("client_disconnect", try schemaContinuationFinishReason(sampling, "client_disconnect"));
+}
+
+test "schema priming streaming and non-streaming delivery emit only the exact suffix" {
+    const a = std.testing.allocator;
+    const p = rp_mod.Protocol.jsonOnly();
+    const suffix = " <think>literal</think>\"}";
+    var streaming = rp_mod.Delivery.init(&p);
+    defer streaming.deinit(a);
+    streaming.payload_byte = 0;
+    streaming.content_started = true;
+    var chunks = std.ArrayList(u8).empty;
+    defer chunks.deinit(a);
+    for (suffix) |b| {
+        try streaming.feed(a, &.{b});
+        try chunks.appendSlice(a, streaming.content.items);
+    }
+    streaming.clearOutput();
+    try streaming.finish(a);
+    try chunks.appendSlice(a, streaming.content.items);
+    var routed: ?rp_mod.Delivery = null;
+    defer if (routed) |*d| d.deinit(a);
+    var constraint: request_mod.Constraint = undefined;
+    constraint.proto = &p;
+    constraint.primed = true;
+    const split = try splitConstrainedResponse(a, &routed, .{ .constraint = &constraint }, suffix, 0, true, false);
+    try std.testing.expectEqualStrings(suffix, split.content);
+    try std.testing.expectEqualStrings(suffix, chunks.items);
+    const usage = try formatChatUsage(a, 100, 7, 0, "");
+    defer a.free(usage);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, usage, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("completion_tokens").?.integer);
+}
+
+test "schema priming never trims bytes already accepted by its grammar" {
+    var c: request_mod.Constraint = undefined;
+    c.primed = true;
+    try std.testing.expectEqual(@as(?usize, null), schemaContinuationTrimStart(.{ .constraint = &c }, 3));
+    c.primed = false;
+    try std.testing.expectEqual(@as(?usize, 3), schemaContinuationTrimStart(.{ .constraint = &c }, 3));
+    try std.testing.expectEqual(@as(?usize, 3), schemaContinuationTrimStart(.{}, 3));
 }

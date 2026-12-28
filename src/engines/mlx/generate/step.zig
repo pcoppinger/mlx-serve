@@ -17,7 +17,6 @@ const computeLogprobs = @import("../sampling/logprobs.zig").computeLogprobs;
 const sampleToken = @import("../sampling/sampler.zig").sampleToken;
 const tokenStops = @import("../../../sdk/request/stops.zig").tokenStops;
 
-
 /// Returns the next token ID, or null when generation is finished.
 ///
 /// Pipeline architecture (matches mlx-lm's generator pattern):
@@ -220,6 +219,13 @@ pub fn nextReasoningStep(self: *Generator, allocator: std.mem.Allocator, constra
     if (constraint.pstate.recovering) {
         return try self.commitForcedConstraintToken(allocator, constraint);
     }
+    if (constraint.reasoningBudgetDue()) {
+        switch (try self.forceConstraintTransition(allocator)) {
+            .committed => |token| return token,
+            .activated => return self.nextConstrainedToken(allocator),
+            .refused => {}, // the hard completion cap still wins
+        }
+    }
     switch (constraint.pstate.phase) {
         .choice, .header => return self.nextChoiceStep(allocator, constraint, proto),
         .reasoning => {},
@@ -238,18 +244,23 @@ pub fn nextReasoningStep(self: *Generator, allocator: std.mem.Allocator, constra
     // suffix the schema rejects is masked out here, never sampled and
     // degraded afterwards.
     const invalid_crossers = try rp_mod.applyReasoningMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, constraint.mask_buf);
-    const lazy = blk: {
-        if (invalid_crossers == 0) break :blk self.sampleLazy(step_logits);
-        var masked_logits = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(masked_logits);
-        try applyGrammarMask(allocator, &masked_logits, step_logits, constraint.mask_buf, self.xfm.s);
-        break :blk self.sampleLazy(masked_logits);
+    const token: u32 = if (self.constraint_token_selected) blk: {
+        self.constraint_token_selected = false;
+        break :blk self.next_token_id;
+    } else blk: {
+        const lazy = sample: {
+            if (invalid_crossers == 0) break :sample self.sampleLazy(step_logits);
+            var masked_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(masked_logits);
+            try applyGrammarMask(allocator, &masked_logits, step_logits, constraint.mask_buf, self.xfm.s);
+            break :sample self.sampleLazy(masked_logits);
+        };
+        defer _ = mlx.mlx_array_free(lazy);
+        try mlx.check(mlx.mlx_array_eval(lazy));
+        var val: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
+        break :blk @intCast(val);
     };
-    defer _ = mlx.mlx_array_free(lazy);
-    try mlx.check(mlx.mlx_array_eval(lazy));
-    var val: i32 = 0;
-    try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
-    const token: u32 = @intCast(val);
     self.next_token_id = token;
 
     for (self.eos_token_ids) |eos_id| {
@@ -296,6 +307,7 @@ pub fn nextReasoningStep(self: *Generator, allocator: std.mem.Allocator, constra
     const payload_suffix = rp_mod.observeProtocolToken(proto, &constraint.pstate, token, token_bytes);
     if (constraint.pstate.invalid) return error.InvalidProtocolTransition;
     if (payload_suffix) |suffix| {
+        constraint.grammar.allowLeadingSeparator();
         // The close delimiter completed inside this token; any bytes after
         // it are the first payload bytes. The pre-sample mask validated
         // every crossing candidate's suffix. A mismatch is an internal
@@ -409,6 +421,7 @@ pub fn nextChoiceStep(self: *Generator, allocator: std.mem.Allocator, constraint
             log.info("[grammar] reasoning opener generated; reasoning unconstrained\n", .{});
         },
         .json, .payload => {
+            if (outcome == .payload) constraint.grammar.allowLeadingSeparator();
             const payload = if (outcome == .payload) outcome.payload else token_bytes;
             if (payload) |bytes| {
                 for (bytes) |b| {
@@ -470,6 +483,12 @@ pub fn nextConstrained(self: *Generator, allocator: std.mem.Allocator) !?u32 {
 }
 
 pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u32 {
+    if (self.sampling.constraint.?.primedComplete()) {
+        self.done = true;
+        self.finish_reason = "stop";
+        return null;
+    }
+    if (self.mtp != null) try self.leaveReasoningMtp(allocator);
     if (!self.has_pending_logits) {
         self.done = true;
         return null;
@@ -501,9 +520,35 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
         }
     }
     if (allowed == 0) {
-        log.warn("[grammar] no token satisfies the schema at this position — disabling further mask enforcement\n", .{});
-        constraint.grammar.dead = true;
-        @memset(constraint.mask_buf, true);
+        // Failure-only, bounded and hex-escaped: retain enough raw suffix to
+        // distinguish a grammar dead end from a tokenizer coverage gap.
+        const state = constraint.grammar.diagnosticState();
+        const legal = try constraint.grammar.allowedBytes();
+        var legal_count: usize = 0;
+        for (legal.bits) |bits| legal_count += @popCount(bits);
+        const ids = self.generated_ids.items;
+        const tail_ids = ids[ids.len -| 16..];
+        var tail: [96]u8 = undefined;
+        var used: usize = 0;
+        for (tail_ids) |id| {
+            if (id >= constraint.token_bytes.bytes.len) continue;
+            const bytes = constraint.token_bytes.bytes[id] orelse continue;
+            // Keep the end, not the beginning, when a token is very large.
+            const keep = @min(bytes.len, tail.len);
+            if (used + keep > tail.len) {
+                const drop = used + keep - tail.len;
+                std.mem.copyForwards(u8, tail[0 .. used - drop], tail[drop..used]);
+                used -= drop;
+            }
+            @memcpy(tail[used .. used + keep], bytes[bytes.len - keep ..]);
+            used += keep;
+        }
+        log.warn("[grammar] no token satisfies schema: step={d} complete={} dead={} legal_bytes={d} state={any} tail_ids={any} tail_hex={x}\n", .{
+            self.step,     constraint.grammar.isComplete(), constraint.grammar.isDead(),
+            legal_count,   state,                           tail_ids,
+            tail[0..used],
+        });
+        return error.NoSchemaToken;
     }
 
     const step_logits = self.pending_logits;
@@ -569,9 +614,8 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
             for (bytes) |b| {
                 const ok = try constraint.grammar.acceptByte(b);
                 if (!ok) {
-                    log.warn("[grammar] sampled token {d} produced byte 0x{x} that was rejected — disabling further mask enforcement\n", .{ token, b });
-                    constraint.grammar.dead = true;
-                    break;
+                    log.warn("[grammar] sampled token {d} produced rejected byte 0x{x}\n", .{ token, b });
+                    return error.InvalidGrammarToken;
                 }
             }
         }
@@ -598,7 +642,7 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
         self.has_pending_logits = true;
     } else {
         self.done = true;
-        self.finish_reason = "length";
+        self.finish_reason = if (constraint.primedComplete()) "stop" else "length";
     }
 
     return token;

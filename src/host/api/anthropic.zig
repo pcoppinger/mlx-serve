@@ -1,5 +1,8 @@
 //! sendAnthropicError; sendAnthropicEvent; stop reasons, tools json, handleAnthropicMessages, non-streaming
 
+const sendSchemaError = @import("schema_check.zig").sendSchemaError;
+const requestPhaseSpecModes = @import("request_options.zig").requestPhaseSpecModes;
+const bindSchemaReasoningBudget = @import("../chat/reasoning/request.zig").bindSchemaReasoningBudget;
 const std = @import("std");
 const ablation = @import("ablation.zig");
 const schema_check = @import("schema_check.zig");
@@ -71,7 +74,6 @@ const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const splitConstrainedResponse = @import("chat_completions.zig").splitConstrainedResponse;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
-const requestSpecModes = @import("request_options.zig").requestSpecModes;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const logHttpSseEvent = @import("../http/respond.zig").logHttpSseEvent;
 const countRejected = @import("../http/errors.zig").countRejected;
@@ -707,14 +709,13 @@ pub fn handleAnthropicMessages(
     var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, enable_thinking, effort_word, continue_final);
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
-    if (output_cfg.schema != null and !has_tools and enable_thinking and reasoning_budget < 0) {
+    if (output_cfg.schema != null and !has_tools and enable_thinking) {
         schema_proto_active = resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, prompt_ids_raw, &schema_proto, true);
     }
     switch (schemaMasksThinking(
         output_cfg.schema != null,
         has_tools,
         enable_thinking,
-        reasoning_budget >= 0,
         schema_proto_active,
     )) {
         .deferred => {},
@@ -723,7 +724,7 @@ pub fn handleAnthropicMessages(
             allocator.free(prompt_ids_raw);
             enable_thinking = false;
             prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, false, effort_word, continue_final);
-            log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
+            log.info("[grammar] reasoning protocol unsupported for this model/prompt; rerendered with thinking off\n", .{});
         },
         .no_mask, .token_zero => schema_proto_active = false,
     }
@@ -848,14 +849,16 @@ pub fn handleAnthropicMessages(
                     log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
                 }
             } else |err| {
-                log.warn("[grammar] schema parse failed ({s}); falling back to prompt-only enforcement\n", .{@errorName(err)});
+                try sendSchemaError(allocator, stream, err, .anthropic);
+                return;
             }
         }
     }
 
-    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget, has_tools);
+    bindSchemaReasoningBudget(sampling.constraint, reasoning_budget);
+    var think_bound = if (schema_proto_active) null else armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget, has_tools);
     defer if (think_bound) |tb| allocator.free(tb.forced);
-    const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
+    const surface_budget: i32 = if (schema_proto_active or think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
     if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
@@ -935,7 +938,7 @@ fn handleAnthropicNonStreaming(
 
     // Speculative decoding dispatch — same `requestSpecModes` as
     // chat-completions (DFlash > MTP > drafter > PLD).
-    const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+    const spec = requestPhaseSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.constraint, if (sampling.constraint != null) sampling.penalized() else sampling.shapesLogits(), 0, requestHasCompany());
     const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;

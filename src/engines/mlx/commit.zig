@@ -388,6 +388,8 @@ fn cancelledPrefillCommitLen(step: usize, prompt_len: usize) ?usize {
 /// keep their checkpoints in the live Generator and commit through the
 /// normal arm above.
 fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache) void {
+    slot.phase_trace.emit(slot.io, .salvage_started, 0, 0);
+    defer slot.phase_trace.emit(slot.io, .salvage_finished, 0, 0);
     const salvage = &slot.cancelled_prefill;
     // Hybrid restore requires SSM checkpoints; a checkpoint-less hybrid
     // entry restores as a cold miss ("hybrid miss") while occupying an LRU

@@ -1,4 +1,6 @@
 //! Generator.initWithOptions: the prompt prefill and every spec-decode arm's setup.
+const rp_mod = @import("../../../sdk/grammar/protocol.zig");
+const applyGrammarMask = @import("../sampling/sampler.zig").applyGrammarMask;
 const speech_mod = @import("speech.zig");
 const depth_bounds = @import("../spec/mtp_depth_bounds.zig");
 const std = @import("std");
@@ -450,6 +452,7 @@ pub fn initWithOptions(
             max_tokens,
             PREFILL_CHUNK,
         );
+        options.phase_trace.emit(io, .prefill_reserve_started, reserved_tokens, 0);
         ctx.cache.reserve(@intCast(reserved_tokens));
         // The arch's own per-request buffers reserve at the same length.
         if (mtp_cache) |*mc| mc.activate();
@@ -459,6 +462,7 @@ pub fn initWithOptions(
             @intCast(reserved_tokens),
         );
 
+        options.phase_trace.emit(io, .prefill_reserve_finished, reserved_tokens, 0);
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
         if (options.prefill_rows) |group| if (options.write_through_hook == null and
             (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
@@ -472,6 +476,7 @@ pub fn initWithOptions(
             // the KV built so far is freed with the slot.
             if (options.cancel_flag) |cf| {
                 if (cf.load(.acquire)) {
+                    options.phase_trace.emit(io, .prefill_cancel_observed, pos + ssm_cp_offset, 0);
                     // Salvage the chunk loop's progress: `forwarded` is
                     // the authoritative length (cache.step only advances
                     // when init completes), the stride checkpoints ride
@@ -516,6 +521,7 @@ pub fn initWithOptions(
             }
             if (has_vision) ctx.vision_splice_offset = vision_rows_consumed;
             const chunk_len: c_int = @intCast(end - pos);
+            options.phase_trace.emit(io, .chunk_started, pos + ssm_cp_offset, end - pos);
             const chunk_shape = [_]c_int{ 1, chunk_len };
             const chunk_input = mlx.mlx_array_new_data(@ptrCast(&ids_i32[pos]), &chunk_shape, 2, .int32);
             defer _ = mlx.mlx_array_free(chunk_input);
@@ -611,6 +617,7 @@ pub fn initWithOptions(
 
             // Eval KV cache — materializes this chunk's K/V, frees activation graph.
             // A batched-prefill row already materialized its KV and SSM states in `Group.joint()`.
+            options.phase_trace.emit(io, .chunk_forward_built, pos + ssm_cp_offset, end - pos);
             const eval_start_ns = if (trace_enabled) prefill_sw.read() else 0;
             if (!from_prefill_rows or mtp_capture or dflash_capture) {
                 const eval_vec = mlx.mlx_vector_array_new();
@@ -655,8 +662,10 @@ pub fn initWithOptions(
                     }
                 }
                 _ = mlx.mlx_eval(eval_vec);
+                options.phase_trace.emit(io, .chunk_eval_finished, end + ssm_cp_offset, end - pos);
             }
             if (!from_prefill_rows) _ = mlx.mlx_clear_cache();
+            options.phase_trace.emit(io, .chunk_cache_clear_finished, end + ssm_cp_offset, end - pos);
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields
@@ -695,6 +704,7 @@ pub fn initWithOptions(
                 );
             }
             pos = end;
+            options.phase_trace.emit(io, .chunk_finished, pos + ssm_cp_offset, @intCast(chunk_len));
             n_chunks += 1;
             // Publish progress once per chunk — same cadence discipline as
             // `inflight_generated_tokens` (once per decode tick), never per token.
@@ -1058,7 +1068,10 @@ pub fn initWithOptions(
     // Constrained generation skips the lazy first-sample fast path: we cannot
     // sample the first token until we have applied the grammar mask, and we
     // cannot pipeline because grammar advancement depends on the realized id.
-    if (sampling.constraint != null) {
+    const reasoning_mtp = mtp_active and sampling.constraint != null and
+        sampling.constraint.?.reasoningMtpEligible() and options.logprobs_n == 0 and
+        std.meta.activeTag(options.mtp_acceptance) == .exact;
+    if (sampling.constraint != null and !reasoning_mtp) {
         // Grammar-constrained requests never speculate; release the MTP
         // history cache / DFlash context if dispatch enabled them anyway.
         if (mtp_cache) |*mc| {
@@ -1108,8 +1121,17 @@ pub fn initWithOptions(
     // pre-forward path below would over-advance the cache and corrupt
     // every verify forward.
     if (drafter_active or pld_active or mtp_active or dspark_active or dflash_active) {
-        const sample_lazy = sampleTokenLazy(logits, sampling, s);
-        _ = mlx.mlx_array_free(logits);
+        var initial_masked: mlx.mlx_array = .{ .ctx = null };
+        defer if (initial_masked.ctx != null) {
+            _ = mlx.mlx_array_free(initial_masked);
+        };
+        if (reasoning_mtp) {
+            const c = sampling.constraint.?;
+            if (try rp_mod.applyReasoningMask(c.proto.?, &c.pstate, c.grammar, c.token_bytes, c.mask_buf) > 0)
+                try applyGrammarMask(allocator, &initial_masked, logits, c.mask_buf, s);
+        }
+        const sample_lazy = sampleTokenLazy(if (initial_masked.ctx != null) initial_masked else logits, sampling, s);
+        if (!reasoning_mtp) _ = mlx.mlx_array_free(logits);
         try mlx.check(mlx.mlx_array_eval(sample_lazy));
         var first_val: i32 = 0;
         try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
@@ -1193,6 +1215,11 @@ pub fn initWithOptions(
         // skipped under PLD / drafter / MTP. The speculative `next*` paths
         // drive every subsequent step with predictable cache offset.
         attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
+        if (reasoning_mtp) {
+            gen.pending_logits = logits;
+            gen.has_pending_logits = true;
+            gen.constraint_token_selected = true;
+        }
         return finishGen(gen, options);
     }
 

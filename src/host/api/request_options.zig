@@ -1,6 +1,9 @@
 //! spec gate threshold, KvAttnMode, resolveKvAttnFused; defaultEnableMtp, dsv4DraftStages, mtpCapable,
 //! admitMtpForCtx; PldDefaults; requestPld; drafter/spec request modes, pickStreamMode
 
+const request_mod = @import("../../sdk/request/request.zig");
+const token_mask = @import("../../sdk/grammar/token_mask.zig");
+const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const std = @import("std");
 const kv_quant_mod = @import("../../sdk/blocks/attention/kv_quant.zig");
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
@@ -556,4 +559,69 @@ test "requestSpecModes: arms standby MTP alongside DFlash iff solo and enable_mt
     // Gemma drafter (non-DFlash) does not arm standby MTP.
     const gemma = requestSpecModes(false, true, true, true, false, true, false, 0, false);
     try std.testing.expect(!gemma.use_mtp_standby);
+}
+
+pub fn requestPhaseSpecModes(
+    enable_pld: bool,
+    enable_drafter: bool,
+    enable_mtp: bool,
+    gemma_drafter_loaded: bool,
+    dflash_loaded: bool,
+    mtp_loaded: bool,
+    constraint: ?*request_mod.Constraint,
+    penalized: bool,
+    logprobs_n: u32,
+    has_company: bool,
+) RequestSpec {
+    if (constraint) |c| return .{
+        .use_mtp = enable_mtp and mtp_loaded and !penalized and logprobs_n == 0 and !has_company and c.reasoningMtpEligible(),
+        .use_drafter = false,
+        .use_pld = false,
+    };
+    return requestSpecModes(enable_pld, enable_drafter, enable_mtp, gemma_drafter_loaded, dflash_loaded, mtp_loaded, penalized, logprobs_n, has_company);
+}
+
+pub fn pickPhaseStreamMode(
+    enable_pld: bool,
+    enable_drafter: bool,
+    enable_mtp: bool,
+    gemma_drafter_loaded: bool,
+    dflash_loaded: bool,
+    mtp_loaded: bool,
+    constraint: ?*request_mod.Constraint,
+    penalized: bool,
+    logprobs_n: u32,
+    has_company: bool,
+) StreamMode {
+    const r = requestPhaseSpecModes(enable_pld, enable_drafter, enable_mtp, gemma_drafter_loaded, dflash_loaded, mtp_loaded, constraint, penalized, logprobs_n, has_company);
+    if (r.use_mtp) return .mtp;
+    if (r.use_drafter) return .drafter;
+    if (r.use_pld) return .pld;
+    return .regular;
+}
+
+test "phase-aware request policy enables only isolated reasoning MTP" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer parsed.deinit();
+    const arena = std.heap.ArenaAllocator.init(a);
+    const words = [_]?[]const u8{ "", "r", null };
+    var tb = try token_mask.TokenBytes.init(arena, &words, 2);
+    defer tb.deinit();
+    var sc: request_mod.SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    var proto = rp_mod.Protocol.jsonOnly();
+    sc.constraint.proto = &proto;
+    sc.constraint.pstate = rp_mod.State.initPromptOpened();
+    const c = &sc.constraint;
+    try std.testing.expectEqual(StreamMode.mtp, pickPhaseStreamMode(true, true, true, true, true, true, c, false, 0, false));
+    try std.testing.expectEqual(StreamMode.regular, pickPhaseStreamMode(true, true, true, true, true, true, c, false, 0, true));
+    try std.testing.expectEqual(StreamMode.regular, pickPhaseStreamMode(true, true, true, true, true, true, c, false, 1, false));
+    try std.testing.expectEqual(StreamMode.regular, pickPhaseStreamMode(true, true, true, true, true, true, c, true, 0, false));
+    try std.testing.expectEqual(StreamMode.regular, pickPhaseStreamMode(true, true, true, true, true, true, null, true, 0, false));
+    try std.testing.expectEqual(StreamMode.regular, pickPhaseStreamMode(true, true, false, true, true, true, c, false, 0, false));
+    sc.constraint.pstate.phase = .json_body;
+    try std.testing.expectEqual(StreamMode.regular, pickPhaseStreamMode(true, true, true, true, true, true, c, false, 0, false));
+    try std.testing.expectEqual(StreamMode.drafter, pickPhaseStreamMode(true, true, true, true, true, true, null, false, 0, false));
 }

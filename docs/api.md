@@ -20,6 +20,8 @@ Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `s
 
 `"suppress_cjk": true` keeps every token that writes CJK (Han, kana, Hangul, CJK punctuation, fullwidth forms) out of sampling, drafts included, on `/v1/messages`, `/v1/responses` and `/v1/completions` too. A non-boolean is a 400, `null` leaves it off, and a model whose engine samples elsewhere (GGUF, Neural Engine) refuses it by name.
 
+For resident-only chat, send `X-MLX-Resident-Only: true` on this endpoint and put the exact current default model ID in the top-level JSON `model` field. The request borrows the model only if it is already ready. An unknown model returns 404, another registered model returns 409, and an unavailable default returns 503. This mode skips aliases, fallback, forwarding and model loading. Keyless LAN sharing does not support this mode. Use it only with a server build that supports this header.
+
 ### Directional ablation
 
 With `--ablation-profiles <dir>` and `--ablation-key-file <path>`, `/v1/chat/completions` and `/v1/completions` take
@@ -36,6 +38,26 @@ A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"v
 `base_config_sha256`: sha256 of the base pack's exact `config.json` bytes) and `direction.safetensors` (one tensor
 `direction`, `[hidden]`, F32/F16/BF16, normalized at load). Make the key with
 `openssl rand -hex 32 > key && chmod 600 key` and serve only over TLS or loopback: the header is a bearer secret.
+## POST /v1/chat/token-count
+
+Accepts the **exact same serialized text-only request** as chat completions.
+Uses the same chat parsing, template rendering, tool/schema/continuation controls
+and loaded tokenizer, then returns before generation:
+
+```json
+{"model":"model-id","request_sha256":"<SHA256 of the exact request body>","prompt_tokens":53701,"context_tokens":262144}
+```
+
+The numbers above illustrate the response shape, not a model-independent limit.
+`context_tokens` is the effective configured context limit. This is not the raw
+text `/tokenize` endpoint and not an estimate from JSON bytes. Media blocks are
+rejected before decoding. It does not generate output or populate generation KV
+caches; rendering/tokenization may warm their existing CPU caches. Local text
+models are supported; provider/LAN proxy models are not currently countable.
+Normal model resolution still applies, including loading a nonresident model;
+CPU-only counting describes rendering/tokenization after that resolution.
+Compare counts against completion usage with `tests/test_chat_token_count.py`
+before relying on this endpoint for request admission.
 
 ### GLP control vector
 
@@ -119,6 +141,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /v1/video/generations` — LTX-Video 2.3 / 2.5 or MiniMax-H3; base64 `rgb8` frames plus `pcm_s16le` audio, mux on your side. LTX 2.5 takes `"decoder": "diffusion"` for its sharper diffusion decoder; long H3 clips chain via `chain_windows`. Opt-in `"preview": true` on `"stream": true` attaches a Latent2RGB JPEG to each denoise `progress` event (`preview_frames`, `preview_max_side`)
 - `POST /v1/3d/generations` — Hunyuan3D-2.1, TRELLIS.2, Pixal3D and Idol (an image to a 3D Gaussian splat: a GLB with `KHR_gaussian_splatting`), base64 GLB
 - `POST /v1/load-model`, `POST /v1/unload-model` — load a discovered model (or one by absolute path), free one now; `"default": true` makes the loaded model the serving default without a restart, and `"if_idle": true` on unload returns 409 `model_busy` instead of waiting on or evicting a busy or loading model
+  - For a single guarded encoder, send `X-MLX-No-Eviction: true` on load, embeddings, and unload. The load requires an identified local MLX embedding model, a byte cap, and room for the estimated bytes and a model slot. It refuses before eviction or a default change. A guarded embedding request uses only that exact ready encoder. A guarded unload can release only the active encoder and cannot release the default. Unguarded clients retain ordinary model management.
 - `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)

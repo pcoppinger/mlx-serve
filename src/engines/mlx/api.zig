@@ -122,13 +122,13 @@ fn cancel(slot: *Slot) void {
     slot.cancel();
 }
 
-fn ensureLoaded(sch: *Scheduler, id: []const u8, out: *?*LoadedModel) ?[]const u8 {
-    out.* = scheduler.ensureLoaded(sch, id) catch |e| return @errorName(e);
+fn ensureLoaded(sch: *Scheduler, id: []const u8, no_eviction: bool, out: *?*LoadedModel) ?[]const u8 {
+    out.* = scheduler.ensureLoaded(sch, id, no_eviction) catch |e| return @errorName(e);
     return null;
 }
 
-fn unload(sch: *Scheduler, id: []const u8, window_ms: ?i64) ?[]const u8 {
-    scheduler.unloadModelIfIdle(sch, id, window_ms) catch |e| return @errorName(e);
+fn unload(sch: *Scheduler, id: []const u8, window_ms: ?i64, guarded: bool) ?[]const u8 {
+    scheduler.unloadModelWithPolicy(sch, id, window_ms, guarded) catch |e| return @errorName(e);
     return null;
 }
 

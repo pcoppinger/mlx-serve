@@ -408,7 +408,11 @@ pub const Scheduler = struct {
 
     /// The model `id` (empty: the default), loaded and held for the caller until `release`.
     pub fn ensureLoaded(self: *Scheduler, id: []const u8) !*LoadedModel {
-        return mlx_engine.ensureLoaded(self, id);
+        return self.ensureLoadedWithPolicy(id, false);
+    }
+
+    pub fn ensureLoadedWithPolicy(self: *Scheduler, id: []const u8, no_eviction: bool) !*LoadedModel {
+        return mlx_engine.ensureLoaded(self, id, no_eviction);
     }
 
     pub fn release(self: *Scheduler, lm: *LoadedModel) void {
@@ -425,7 +429,11 @@ pub const Scheduler = struct {
     }
 
     pub fn unloadModel(self: *Scheduler, id: []const u8) !void {
-        return mlx_engine.unloadModel(self, id);
+        return self.unloadModelWithPolicy(id, false);
+    }
+
+    pub fn unloadModelWithPolicy(self: *Scheduler, id: []const u8, guarded: bool) !void {
+        return mlx_engine.unloadModel(self, id, guarded);
     }
 
     pub fn unloadModelIfIdle(self: *Scheduler, id: []const u8, window_ms: ?i64) !void {

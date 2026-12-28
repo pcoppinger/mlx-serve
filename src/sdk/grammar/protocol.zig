@@ -409,6 +409,7 @@ pub const Phase = enum { choice, header, reasoning, json_body };
 /// length (the close matcher keeps only the last `MAX_MARKER_BYTES` bytes).
 pub const State = struct {
     phase: Phase = .json_body,
+    reasoning_tokens: u32 = 0,
     header_cursor: u8 = 0,
     header_candidates: u32 = 0,
     invalid: bool = false,
@@ -436,7 +437,6 @@ pub const State = struct {
     pub fn initChoice() State {
         return .{ .phase = .choice };
     }
-
 };
 
 // ── Choice-phase opener predicates ───────────────────────────────────────────
@@ -520,7 +520,7 @@ pub fn applyChoiceMask(
     grammar: *json_grammar.Grammar,
     tb: *const token_mask.TokenBytes,
     mask: []bool,
-) std.mem.Allocator.Error!u32 {
+) token_mask.MaskError!u32 {
     var allowed: u32 = 0;
     if (state.open_cursor == 0) {
         const base = try token_mask.buildMask(grammar, tb, mask);
@@ -692,7 +692,10 @@ fn observeHeader(p: *const Protocol, state: *State, bytes: []const u8) ?[]const 
 /// header. Only the returned suffix belongs to the JSON grammar.
 pub fn observeProtocolToken(p: *const Protocol, state: *State, id: u32, ordinary: ?[]const u8) ?[]const u8 {
     switch (state.phase) {
-        .reasoning => return observeReasoningToken(p, state, id, ordinary),
+        .reasoning => {
+            state.reasoning_tokens +|= 1;
+            return observeReasoningToken(p, state, id, ordinary);
+        },
         .header => {
             const bytes = p.tokenText(id, ordinary) orelse {
                 state.invalid = true;
@@ -749,6 +752,7 @@ fn acceptsSuffix(grammar: *json_grammar.Grammar, suffix: []const u8) !bool {
     const snap = try grammar.snapshot();
     defer grammar.discardSnapshot(snap);
     defer grammar.restoreFrom(snap) catch unreachable; // original stack capacity is retained
+    grammar.allowLeadingSeparator();
     for (suffix) |c| if (!try grammar.acceptByteFast(c)) return false;
     return true;
 }
@@ -971,6 +975,33 @@ test "choice mask at cursor 0: opener candidates and JSON starts, nothing else" 
     try testing.expect(!mask[Vocab.prose]); // prose is neither
     try testing.expect(!mask[Vocab.eos]); // grammar incomplete → no EOS
     _ = allowed;
+}
+
+test "reasoning separator probes are bounded and leave initial choice strict" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try json_grammar.Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const words = try arena.allocator().dupe(?[]const u8, &.{
+        "</think>\n\n{\"x\":1}",                               "</think>\n\n{\"x\":\"bad\"}",
+        "</think>\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n{\"x\":1}", "</think>\n\n",
+    });
+    var tb = try token_mask.TokenBytes.init(arena, words, null);
+    defer tb.deinit();
+    var p = makeProtocol(BARE_THINK_OPENER, BARE_THINK_CLOSER, &.{});
+    p.closer_atomic = null;
+    p.closer_span_candidates = &.{ 0, 1, 2, 3 };
+    var state = State.initPromptOpened();
+    var mask: [4]bool = undefined;
+    _ = try applyReasoningMask(&p, &state, &g, &tb, &mask);
+    try testing.expect(mask[0]);
+    try testing.expect(!mask[1]);
+    try testing.expect(!mask[2]);
+    try testing.expect(mask[3]);
+    try testing.expect(!try g.acceptByte('\n')); // probes cannot widen the initial grammar
 }
 
 test "choice mask: once opener bytes are in flight only opener continuations remain" {

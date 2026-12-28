@@ -17,6 +17,23 @@ fn thinkBoundShouldFire(tb: *const generate_mod.ThinkBound, pending: ?u32) bool 
 /// through the model this tick; an MTP slot ramps back to speculating, any other
 /// spec mode decodes regular (`spec_disable_reason = .think_bound`). True = the slot's tick is spent.
 pub fn thinkBoundTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
+    if (gen.sampling.constraint) |constraint| {
+        if (constraint.reasoningBudgetDue()) {
+            switch (try gen.forceConstraintTransition(slot.allocator)) {
+                .committed => |token| {
+                    slot.pushToken(token);
+                    slot.completion_tokens += 1;
+                    if (token != 0) slot.was_pad_only = false;
+                    std.debug.assert(slot.completion_tokens == gen.completion_tokens);
+                    if (!constraint.pstate.recovering)
+                        log.info("[grammar] reasoning budget {d} reached; boundary forced into constrained JSON\n", .{constraint.reasoning_budget.?});
+                    return true;
+                },
+                .activated => return true,
+                .refused => {},
+            }
+        }
+    }
     const tb = gen.sampling.think_bound orelse return false;
     tb.observe(gen.generated_ids.items);
     gen.syncThinkingTemperature();

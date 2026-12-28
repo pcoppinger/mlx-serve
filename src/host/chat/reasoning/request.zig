@@ -528,12 +528,10 @@ pub fn schemaMasksThinking(
     has_schema: bool,
     has_tools: bool,
     enable_thinking: bool,
-    has_finite_reasoning_budget: bool,
     protocol_ready: bool,
 ) SchemaThinkingPolicy {
     if (!has_schema or has_tools) return .no_mask;
     if (!enable_thinking) return .token_zero;
-    if (has_finite_reasoning_budget) return .fallback_thinking_off;
     if (protocol_ready) return .deferred;
     return .fallback_thinking_off;
 }
@@ -755,12 +753,11 @@ test "resolveThinking: forced effort outranks unforced thinking defaults" {
 
 test "schema thinking policy defers only a resolved reasoning protocol" {
     const decide = schemaMasksThinking;
-    try std.testing.expectEqual(SchemaThinkingPolicy.no_mask, decide(false, false, true, false, true));
-    try std.testing.expectEqual(SchemaThinkingPolicy.no_mask, decide(true, true, true, true, true));
-    try std.testing.expectEqual(SchemaThinkingPolicy.token_zero, decide(true, false, false, true, false));
-    try std.testing.expectEqual(SchemaThinkingPolicy.deferred, decide(true, false, true, false, true));
-    try std.testing.expectEqual(SchemaThinkingPolicy.fallback_thinking_off, decide(true, false, true, true, true));
-    try std.testing.expectEqual(SchemaThinkingPolicy.fallback_thinking_off, decide(true, false, true, false, false));
+    try std.testing.expectEqual(SchemaThinkingPolicy.no_mask, decide(false, false, true, true));
+    try std.testing.expectEqual(SchemaThinkingPolicy.no_mask, decide(true, true, true, true));
+    try std.testing.expectEqual(SchemaThinkingPolicy.token_zero, decide(true, false, false, false));
+    try std.testing.expectEqual(SchemaThinkingPolicy.deferred, decide(true, false, true, true));
+    try std.testing.expectEqual(SchemaThinkingPolicy.fallback_thinking_off, decide(true, false, true, false));
 
     // A suffixed think tail classifies as resolvable (the resolver owns the
     // capability checks); channel-family and plain ChatML tails do not, and
@@ -771,7 +768,7 @@ test "schema thinking policy defers only a resolved reasoning protocol" {
         "<|im_start|>assistant\n",
     };
     for (unsupported_tails) |tail| {
-        try std.testing.expectEqual(SchemaThinkingPolicy.fallback_thinking_off, decide(true, false, true, false, chat_mod.promptThinkTailClass(tail) != .none));
+        try std.testing.expectEqual(SchemaThinkingPolicy.fallback_thinking_off, decide(true, false, true, chat_mod.promptThinkTailClass(tail) != .none));
     }
 }
 
@@ -954,4 +951,9 @@ test "inkling think bound: commits text channel without tools, leaves tool choic
     try addSpecial(&incomplete, a, 200099, chat_mod.BARE_THINK_CLOSER);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, false) == null);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, true) == null);
+}
+
+pub fn bindSchemaReasoningBudget(constraint: ?*@import("../../../sdk/grammar/constraint.zig").Constraint, budget: i32) void {
+    const value = constraint orelse return;
+    if (value.proto != null and budget >= 0) value.reasoning_budget = @intCast(budget);
 }

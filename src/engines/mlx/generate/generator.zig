@@ -59,6 +59,11 @@ const clearsPoolAtPrefillEnd = @import("prefill_chunk.zig").clearsPoolAtPrefillE
 const shouldClearAllocatorCache = @import("prefill_chunk.zig").shouldClearAllocatorCache;
 
 pub const Generator = struct {
+    pub const leaveReasoningMtp = @import("../spec/mtp/round.zig").leaveReasoningMtp;
+    pub const observeReasoningMtp = @import("../spec/mtp/round.zig").observeReasoningMtp;
+    pub const reasoningBatchReady = @import("../spec/mtp/round.zig").reasoningBatchReady;
+    pub const prepareReasoningToken = @import("../spec/mtp/round.zig").prepareReasoningToken;
+    pub const reasoningBatchRow = @import("../spec/mtp/round.zig").reasoningBatchRow;
     pub const specTreeFor = @import("../spec/tree.zig").specTreeFor;
     pub const MtpGraphFn = @import("../spec/tree.zig").MtpGraphFn;
     xfm: *Transformer,
@@ -117,6 +122,8 @@ pub const Generator = struct {
     // Async pipeline state: pre-computed forward pass logits for next decode step
     pending_logits: mlx.mlx_array = .{},
     has_pending_logits: bool = false,
+    // Phase-aware MTP keeps t1 unforwarded and its original distribution for a serial boundary tick.
+    constraint_token_selected: bool = false,
     // Deferred token: lazy array from async pipeline, eval'd at start of next iteration
     pending_token: mlx.mlx_array = .{},
     has_pending_token: bool = false,

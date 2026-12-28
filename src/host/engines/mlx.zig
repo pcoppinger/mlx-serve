@@ -33,11 +33,11 @@ pub const Api = struct {
     complete: *const fn (*Scheduler, *Slot) void,
     cancel: *const fn (*Slot) void,
     // ── models
-    ensure_loaded: *const fn (*Scheduler, []const u8, *?*LoadedModel) Err,
+    ensure_loaded: *const fn (*Scheduler, []const u8, bool, *?*LoadedModel) Err,
     release: *const fn (*Scheduler, *LoadedModel) void,
     release_status: *const fn (*Scheduler, *LoadedModel) void,
     load_error_name: *const fn (*Scheduler, std.mem.Allocator, []const u8) ?[]u8,
-    unload: *const fn (*Scheduler, []const u8, ?i64) Err,
+    unload: *const fn (*Scheduler, []const u8, ?i64, bool) Err,
     unload_if_idle: *const fn (*Scheduler, []const u8) Err,
     free_model_state: *const fn (*LoadedModel) void,
     unload_resident: *const fn (*LoadedModel) void,
@@ -279,18 +279,18 @@ pub fn submit(sch: *Scheduler, p: params.SubmitParams) !*Slot {
     return out.?;
 }
 
-pub fn ensureLoaded(sch: *Scheduler, id: []const u8) !*LoadedModel {
+pub fn ensureLoaded(sch: *Scheduler, id: []const u8, no_eviction: bool) !*LoadedModel {
     var out: ?*LoadedModel = null;
-    try err_name.check(api().ensure_loaded(sch, id, &out));
+    try err_name.check(api().ensure_loaded(sch, id, no_eviction, &out));
     return out.?;
 }
 
-pub fn unloadModel(sch: *Scheduler, id: []const u8) !void {
-    try err_name.check(api().unload(sch, id, null));
+pub fn unloadModel(sch: *Scheduler, id: []const u8, guarded: bool) !void {
+    try err_name.check(api().unload(sch, id, null, guarded));
 }
 
 pub fn unloadModelIfIdle(sch: *Scheduler, id: []const u8, window_ms: ?i64) !void {
-    try err_name.check(api().unload(sch, id, window_ms));
+    try err_name.check(api().unload(sch, id, window_ms, false));
 }
 
 pub fn unloadModelOnlyIfIdle(sch: *Scheduler, id: []const u8) !void {

@@ -1,5 +1,6 @@
 //! A request slot: per-request state the inference thread drives and the connection thread drains.
 
+const request_phase = @import("../../sdk/util/request_phase_trace.zig");
 const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -75,6 +76,7 @@ pub const Slot = struct {
     session: u64 = 0,
     client: metrics_mod.Client = .other,
     request_id: u64 = 0,
+    phase_trace: request_phase.Trace = .{},
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
@@ -326,6 +328,7 @@ pub const Slot = struct {
             .session = params.session,
             .client = params.client,
             .request_id = metrics_mod.nextRequestId(),
+            .phase_trace = params.phase_trace,
             .mrope_pos = params.mrope_pos,
             .mrope_total = params.mrope_total,
             .mrope_delta = params.mrope_delta,
@@ -419,6 +422,7 @@ pub const Slot = struct {
             .glp = params.glp,
         };
 
+        slot.phase_trace = slot.phase_trace.withSlot(slot.request_id);
         return slot;
     }
 
@@ -427,6 +431,10 @@ pub const Slot = struct {
     /// finished/errored it AND the connection thread has consumed the final
     /// `done`/`err` from `waitNext`).
     pub fn deinit(self: *Slot) void {
+        const trace = self.phase_trace;
+        const trace_io = self.io;
+        trace.emit(trace_io, .cleanup_started, 0, 0);
+        defer trace.emit(trace_io, .cleanup_finished, 0, 0);
         // A slot freed before its terminator (a cancel pulled into cleanup) still tells its stream it is done.
         if (self.sink != null) self.emitFinished(.cancelled, null);
         if (self.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.markQsaPooledRopeStale();
@@ -741,6 +749,9 @@ pub const Slot = struct {
     /// Connection thread: signal cancellation. The inference thread will
     /// drop this slot at the next tick boundary.
     pub fn cancel(self: *Slot) void {
+        const trace = self.phase_trace;
+        const trace_io = self.io;
+        defer trace.emit(trace_io, .cancellation_signalled, 0, 0);
         self.cancelled.store(true, .release);
         self.out_mu.lockUncancelable(self.io);
         defer self.out_mu.unlock(self.io);
@@ -794,4 +805,26 @@ test "a +glp request keys its own prefix-cache variant and asks its forwards to 
     defer steered.deinit();
     try testing.expect(!plain.ctx.glp and plain.cache_variant == 0);
     try testing.expect(steered.ctx.glp and steered.cache_variant != 0);
+}
+
+test "request phase trace cancellation wakes the real slot without changing its identity" {
+    var slot: Slot = undefined;
+    slot.io = std.testing.io;
+    slot.phase_trace = request_phase.Trace.begin(std.testing.io, true, "private request", .http).withSlot(42);
+    slot.cancelled = .init(false);
+    slot.out_mu = .init;
+    slot.out_cond = .init;
+    slot.out_event = .unset;
+    slot.out_buf = .empty;
+    slot.out_idx = 0;
+    slot.finished = false;
+    slot.error_code = null;
+    const original = slot.phase_trace;
+    slot.cancel();
+    try std.testing.expect(slot.cancelled.load(.acquire));
+    const result = slot.waitNextTimeout(1) orelse return error.MissingCancellationWake;
+    try std.testing.expect(result == .done);
+    try std.testing.expectEqual(original.id, slot.phase_trace.id);
+    try std.testing.expectEqual(original.slot, slot.phase_trace.slot);
+    try std.testing.expectEqualSlices(u8, &original.sha256, &slot.phase_trace.sha256);
 }

@@ -152,6 +152,7 @@ fn countSlot(m: *metrics_mod.Metrics, slot: anytype, outcome: metrics_mod.Outcom
         slot.cached_tokens,
         slot.model.id,
     );
+    if (comptime @hasField(@TypeOf(slot.*), "phase_trace")) slot.phase_trace.emit(slot.io, .terminal_accounted, 0, 0);
 }
 
 /// Both writes are `.seq_cst` inside the bracket, as are the sampler's loads: a sample that sees either one also
@@ -173,6 +174,7 @@ pub fn recordSlotCleanup(metrics: ?*metrics_mod.Metrics, slot: anytype) void {
     if (slot.error_code) |name| if (std.mem.eql(u8, name, "PrefillDoesNotFit")) {
         slot.metrics_recorded = true;
         m.recordRejected();
+        if (comptime @hasField(@TypeOf(slot.*), "phase_trace")) slot.phase_trace.emit(slot.io, .terminal_accounted, 0, 0);
         return;
     };
     recordSlotEnd(m, slot, cleanupOutcome(slot));
@@ -190,6 +192,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
 }
 
 pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, commit_cache: bool) void {
+    const trace = slot.phase_trace;
     // Emit the `[spec-stats]` summary (no-op for non-speculative slots).
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.
@@ -235,8 +238,10 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // captured exactly at prefill completion); recordRequest derives
     // e2e = first_token_ns + decode_ns.
     if (sch.decode_tick) |tick| slot.decode_ns +|= tick.read();
+    trace.emit(sch.io, .terminal_record_attempted, 0, 0);
     recordSlotFinish(sch.metrics, &sch.inflight_generated_tokens, slot, finishOutcome(reason, latched));
     publishSlotTerminator(slot, reason, latched);
+    trace.emit(sch.io, .post_terminal_cache_started, 0, 0);
     if (hc_opt) |hc| {
         if (stream_opt) |s| {
             hc.flushPendingDisk(s);
@@ -251,7 +256,10 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+    if (finishReturnsPool(sch)) {
+        _ = mlx.mlx_clear_cache();
+        trace.emit(sch.io, .post_terminal_cache_finished, 0, 0);
+    }
 }
 
 /// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.

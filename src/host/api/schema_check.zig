@@ -28,3 +28,16 @@ test "schema check: schemas the grammar rejects get a named message, valid ones 
     try std.testing.expect((try check("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":\"a\"}")) != null);
     try std.testing.expect((try check("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"]}")) == null);
 }
+
+pub fn sendSchemaError(allocator: std.mem.Allocator, stream: *@import("../http/conn.zig").Conn, err: anyerror, surface: enum { openai, anthropic }) !void {
+    var buf: [160]u8 = undefined;
+    const message = try std.fmt.bufPrint(&buf, "JSON schema cannot be enforced: {s}", .{@errorName(err)});
+    const oom = err == error.OutOfMemory;
+    const code: u32 = if (oom) 500 else 400;
+    const error_type = if (oom) "internal_error" else "invalid_request_error";
+    @import("../../sdk/util/log.zig").warn("[grammar] schema admission rejected ({s})\n", .{@errorName(err)});
+    switch (surface) {
+        .anthropic => try @import("anthropic.zig").sendAnthropicError(allocator, stream, error_type, message, code),
+        else => try @import("../http/errors.zig").sendErrorResponse(allocator, stream, if (oom) "500 Internal Server Error" else "400 Bad Request", error_type, message, code),
+    }
+}

@@ -48,6 +48,11 @@ pub const TokenizeCache = struct {
         last_used: u64,
     };
 
+    /// Exact JSON prefills and trimmed prose prefills render different bytes.
+    pub fn continuationKey(key: u64, exact: bool) u64 {
+        return if (exact) std.hash.Wyhash.hash(key, "exact-json-continuation") else key;
+    }
+
     pub fn init(allocator: std.mem.Allocator, capacity: u32) TokenizeCache {
         return .{ .allocator = allocator, .capacity = capacity };
     }
@@ -266,4 +271,12 @@ test "TokenizeCache get/put + LRU eviction" {
     defer std.testing.allocator.free(got_a);
     try std.testing.expectEqualSlices(u32, &a, got_a);
     try std.testing.expect((try c.get(io, 0xB, std.testing.allocator)) == null);
+}
+
+test "schema priming exact and trimmed prompt renders cannot share a tokenize key" {
+    const messages = [_]chat_mod.Message{.{ .role = "assistant", .content = "{\"a\":\"space " }};
+    const key = TokenizeCache.keyFor(&messages, null, null, false, null, true, null).?;
+    try std.testing.expectEqual(key, TokenizeCache.continuationKey(key, false));
+    try std.testing.expect(key != TokenizeCache.continuationKey(key, true));
+    try std.testing.expectEqual(TokenizeCache.continuationKey(key, true), TokenizeCache.continuationKey(key, true));
 }

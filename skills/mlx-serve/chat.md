@@ -46,6 +46,17 @@ parts (base64 data URLs) on models with the `vision` capability.
 `POST /v1/messages` (Anthropic SDK) and `POST /v1/responses` (OpenAI Responses)
 serve the same models. Ollama clients work against `/api/*`.
 
+## Chat admission: `POST /v1/chat/token-count`
+
+Send the exact serialized text-only chat-completions request to count its rendered
+prompt with the same parser, chat template, tool/schema/continuation controls and
+loaded tokenizer. The response contains `model`, `request_sha256` (SHA256 of the
+exact request body), `prompt_tokens`, and `context_tokens` (the configured limit).
+Use the count to trim history before submitting generation; it does not reserve
+capacity for a later request. It returns before generation and does not populate
+generation KV caches. Media blocks and provider/LAN proxy models are rejected.
+Normal model resolution still applies and may load a nonresident local model.
+
 ## Embeddings: `POST /v1/embeddings`
 
 For a model with the `embeddings` capability. OpenAI shape:

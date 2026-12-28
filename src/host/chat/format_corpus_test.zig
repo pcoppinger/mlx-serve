@@ -148,6 +148,117 @@ test "format corpus: late system notes never vanish or rewrite supported history
     }
 }
 
+test "format corpus: object alternatives never erase a required child" {
+    const schema_mod = @import("../../sdk/grammar/json_schema.zig");
+    const grammar_mod = @import("../../sdk/grammar/json_grammar.zig");
+    for ([_][]const u8{ "tasks", "deliverables", "records" }) |name| {
+        const raw = try std.fmt.allocPrint(testing.allocator,
+            \\{{"anyOf":[{{"type":"object","required":["state"],"additionalProperties":false,"properties":{{"state":{{"const":"blocked"}}}}}},{{"type":"object","required":["state","{s}"],"additionalProperties":false,"properties":{{"state":{{"const":"completed"}},"{s}":{{"type":"array","minItems":1,"items":{{"type":"string","minLength":1}}}}}}}}]}}
+        , .{ name, name });
+        defer testing.allocator.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, raw, .{});
+        defer parsed.deinit();
+        var schema = try schema_mod.parse(testing.allocator, parsed.value);
+        defer schema.deinit();
+        for ([_]struct { value: []const u8, valid: bool }{
+            .{ .value = "[\"one\"]", .valid = true },
+            .{ .value = "[]", .valid = false },
+            .{ .value = "[\"\"]", .valid = false },
+            .{ .value = "\"[]\"", .valid = false },
+        }) |case| {
+            const text = try std.fmt.allocPrint(testing.allocator, "{{\"{s}\":{s},\"state\":\"completed\"}}", .{ name, case.value });
+            defer testing.allocator.free(text);
+            var g = try grammar_mod.Grammar.init(testing.allocator, &schema);
+            defer g.deinit();
+            var accepted = true;
+            for (text) |byte| {
+                if (!try g.acceptByte(byte)) {
+                    accepted = false;
+                    break;
+                }
+            }
+            try testing.expectEqual(case.valid, accepted and g.isComplete());
+        }
+    }
+}
+
+test "format corpus: type-distinct unions preserve nested constraints" {
+    const schema_mod = @import("../../sdk/grammar/json_schema.zig");
+    const grammar_mod = @import("../../sdk/grammar/json_grammar.zig");
+    const forms = [_][]const u8{
+        \\{"type":["string","array"],"minLength":1,"minItems":1,"items":{"type":"string","minLength":1}}
+        ,
+        \\{"oneOf":[{"type":"string","minLength":1},{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]}
+        ,
+        \\{"anyOf":[{"type":"string","minLength":1},{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]}
+        ,
+    };
+    for (forms) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, raw, .{});
+        defer parsed.deinit();
+        var schema = try schema_mod.parse(testing.allocator, parsed.value);
+        defer schema.deinit();
+        const Case = struct { text: []const u8, valid: bool };
+        for ([_]Case{
+            .{ .text = "\"paragraph\"", .valid = true },
+            .{ .text = "[\"one\",\"two\"]", .valid = true },
+            .{ .text = "\"\"", .valid = false },
+            .{ .text = "[]", .valid = false },
+            .{ .text = "[\"one\",\"\"]", .valid = false },
+            .{ .text = "42", .valid = false },
+        }) |case| {
+            var g = try grammar_mod.Grammar.init(testing.allocator, &schema);
+            defer g.deinit();
+            var accepted = true;
+            for (case.text) |byte| {
+                if (!try g.acceptByte(byte)) {
+                    accepted = false;
+                    break;
+                }
+            }
+            try testing.expectEqual(case.valid, accepted and g.isComplete());
+        }
+    }
+}
+
+test "format corpus: tool maps admit exactly one key regardless of name" {
+    const schema_mod = @import("../../sdk/grammar/json_schema.zig");
+    const grammar_mod = @import("../../sdk/grammar/json_grammar.zig");
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"type":"object","properties":{"read_file":{"type":"object"},"list_files":{"type":"object"},"search_text":{"type":"object"}},"minProperties":1,"maxProperties":1,"additionalProperties":false}
+    , .{});
+    defer parsed.deinit();
+    var schema = try schema_mod.parse(testing.allocator, parsed.value);
+    defer schema.deinit();
+    const names = [_][]const u8{ "read_file", "list_files", "search_text" };
+    for (names) |first| {
+        var buf: [160]u8 = undefined;
+        const valid = try std.fmt.bufPrint(&buf, "{{\"{s}\":{{}}}}", .{first});
+        var g = try grammar_mod.Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        for (valid) |byte| try testing.expect(try g.acceptByte(byte));
+        try testing.expect(g.isComplete());
+        for (names) |second| {
+            if (std.mem.eql(u8, first, second)) continue;
+            const invalid = try std.fmt.bufPrint(&buf, "{{\"{s}\":{{}},\"{s}\":{{}}}}", .{ first, second });
+            var bad = try grammar_mod.Grammar.init(testing.allocator, &schema);
+            defer bad.deinit();
+            var rejected = false;
+            for (invalid) |byte| {
+                if (!try bad.acceptByte(byte)) {
+                    rejected = true;
+                    break;
+                }
+            }
+            try testing.expect(rejected);
+        }
+    }
+    var empty = try grammar_mod.Grammar.init(testing.allocator, &schema);
+    defer empty.deinit();
+    try testing.expect(try empty.acceptByte('{'));
+    try testing.expect(!try empty.acceptByte('}'));
+}
+
 test "format corpus: MTP cost profiles classify full target tensor surfaces" {
     const Case = struct {
         bits: u32,
@@ -3461,19 +3572,21 @@ const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 /// Every family's turn, think and tool markers; role markers flagged `special: true`, think/tool tags not
 /// (as Qwen and DeepSeek ship them), so the control set must also come from the template.
 const content_markers = [_]struct { text: []const u8, flagged: bool }{
-    .{ .text = "<|im_start|>", .flagged = true },       .{ .text = "<|im_end|>", .flagged = true },
-    .{ .text = "<|endoftext|>", .flagged = true },      .{ .text = "<start_of_turn>", .flagged = true },
-    .{ .text = "<end_of_turn>", .flagged = true },      .{ .text = "<|turn>", .flagged = true },
-    .{ .text = "<turn|>", .flagged = true },            .{ .text = "<|start|>", .flagged = true },
-    .{ .text = "<|channel|>", .flagged = true },        .{ .text = "<|message|>", .flagged = true },
-    .{ .text = "<|end|>", .flagged = true },            .{ .text = "<|user|>", .flagged = true },
-    .{ .text = "<|assistant|>", .flagged = true },      .{ .text = "<|system|>", .flagged = true },
-    .{ .text = "<|observation|>", .flagged = true },    .{ .text = "<｜begin▁of▁sentence｜>", .flagged = true },
-    .{ .text = "<｜User｜>", .flagged = false },         .{ .text = "<｜Assistant｜>", .flagged = false },
-    .{ .text = "<think>", .flagged = false },           .{ .text = "</think>", .flagged = false },
-    .{ .text = "<tool_call>", .flagged = false },       .{ .text = "</tool_call>", .flagged = false },
-    .{ .text = "<tool_response>", .flagged = false },   .{ .text = "</tool_response>", .flagged = false },
-    .{ .text = "<arg_key>", .flagged = false },         .{ .text = "<arg_value>", .flagged = false },
+    .{ .text = "<|im_start|>", .flagged = true },     .{ .text = "<|im_end|>", .flagged = true },
+    .{ .text = "<|endoftext|>", .flagged = true },    .{ .text = "<start_of_turn>", .flagged = true },
+    .{ .text = "<end_of_turn>", .flagged = true },    .{ .text = "<|turn>", .flagged = true },
+    .{ .text = "<turn|>", .flagged = true },          .{ .text = "<|start|>", .flagged = true },
+    .{ .text = "<|channel|>", .flagged = true },      .{ .text = "<|message|>", .flagged = true },
+    .{ .text = "<|end|>", .flagged = true },          .{ .text = "<|user|>", .flagged = true },
+    .{ .text = "<|assistant|>", .flagged = true },    .{ .text = "<|system|>", .flagged = true },
+    .{ .text = "<|observation|>", .flagged = true },
+    .{ .text = "<｜begin▁of▁sentence｜>", .flagged = true },
+    .{ .text = "<｜User｜>", .flagged = false },
+    .{ .text = "<｜Assistant｜>", .flagged = false },
+    .{ .text = "<think>", .flagged = false },         .{ .text = "</think>", .flagged = false },
+    .{ .text = "<tool_call>", .flagged = false },     .{ .text = "</tool_call>", .flagged = false },
+    .{ .text = "<tool_response>", .flagged = false }, .{ .text = "</tool_response>", .flagged = false },
+    .{ .text = "<arg_key>", .flagged = false },       .{ .text = "<arg_value>", .flagged = false },
     .{ .text = "｜DSML｜", .flagged = false },
 };
 
@@ -3680,4 +3793,118 @@ test "format corpus: Inkling thinking-off without tools commits the text message
     const small_on = try chat.renderChatTemplate(a, &ask, &small, null, null, true, null, false);
     defer a.free(small_on);
     try testing.expect(std.mem.endsWith(u8, small_on, turn ++ "<|message_model|>"));
+}
+
+test "format corpus: reasoning separators stay bounded and schema constrained across protocols" {
+    const rp = @import("../../sdk/grammar/protocol.zig");
+    const jg = @import("../../sdk/grammar/json_grammar.zig");
+    const js = @import("../../sdk/grammar/json_schema.zig");
+    const tm = @import("../../sdk/grammar/token_mask.zig");
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}
+    , .{});
+    defer parsed.deinit();
+    var schema = try js.parse(a, parsed.value);
+    defer schema.deinit();
+    inline for (std.meta.tags(rp.Kind)) |kind| {
+        var p = rp.Protocol{ .kind = kind };
+        _ = p.setCloser(if (kind == .suffixed_think) "</think:opensource>" else rp.BARE_THINK_CLOSER);
+        p.configureChannels();
+        var header: []const u8 = "";
+        for (p.headers[0..p.header_len]) |rule| {
+            if (rule.target == .json_body) {
+                header = rule.text;
+                break;
+            }
+        }
+        var arena = std.heap.ArenaAllocator.init(a);
+        const al = arena.allocator();
+        const words = try al.alloc(?[]const u8, 3);
+        words[0] = try std.fmt.allocPrint(al, "{s}{s}\n\n{{\"x\":1}}", .{ p.closerText(), header });
+        words[1] = try std.fmt.allocPrint(al, "{s}{s}\n\n{{\"x\":\"bad\"}}", .{ p.closerText(), header });
+        words[2] = try std.fmt.allocPrint(al, "{s}{s}{s}{{\"x\":1}}", .{ p.closerText(), header, "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n" });
+        var tb = try tm.TokenBytes.init(arena, words, null);
+        defer tb.deinit();
+        p.closer_span_candidates = &.{ 0, 1, 2 };
+        var grammar = try jg.Grammar.init(a, &schema);
+        defer grammar.deinit();
+        const state = rp.State.initPromptOpened();
+        var mask: [3]bool = @splat(true);
+        _ = try rp.applyReasoningMask(&p, &state, &grammar, &tb, &mask);
+        try testing.expect(mask[0]);
+        try testing.expect(!mask[1]);
+        try testing.expect(!mask[2]);
+        try testing.expect(!try grammar.acceptByte('\n'));
+    }
+}
+
+test "format corpus: schema priming preserves acceptance at every UTF-8 cut across JSON value classes" {
+    const generate = @import("../../sdk/request/request.zig");
+    const tm = @import("../../sdk/grammar/token_mask.zig");
+    const proto_mod = @import("../../sdk/grammar/protocol.zig");
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"type":"object","properties":{"value":{"type":["string","array","object","number","boolean","null"],"additionalProperties":true}},"required":["value"],"additionalProperties":false}
+    , .{});
+    defer parsed.deinit();
+    const arena = std.heap.ArenaAllocator.init(a);
+    var tb = try tm.TokenBytes.init(arena, &.{null}, 0);
+    defer tb.deinit();
+    const proto = proto_mod.Protocol.jsonOnly();
+    for ([_][]const u8{
+        "{\"value\":\"  </think> \\n café \\u263a \\\"\"}",
+        "{\"value\":[true,null,-12.5e+2,{\"n\":\"nested\"}]}",
+        "{\"value\":{\"key\":[]}}",
+        "{\"value\":42}",
+        "{\"value\":true}",
+        "{\"value\":null}",
+    }) |whole| {
+        for (0..whole.len + 1) |cut| {
+            if (!std.unicode.utf8ValidateSlice(whole[0..cut])) continue;
+            var sc: generate.SchemaConstraint = undefined;
+            try sc.initFromValue(a, parsed.value, &tb);
+            defer sc.deinit();
+            sc.deferWithProtocol(&proto);
+            try sc.prime(whole[0..cut]);
+            sc.prime(whole[cut..]) catch |err| {
+                std.debug.print("priming corpus rejected cut {d} of {s}\n", .{ cut, whole });
+                return err;
+            };
+            try testing.expect(sc.constraint.primedComplete());
+            _ = try tm.buildMask(&sc.grammar, &tb, sc.mask_buf);
+            try testing.expect(sc.mask_buf[0]);
+        }
+    }
+}
+
+test "format corpus: capped JSON transitions remain viable through priming and token masking" {
+    const generate = @import("../../sdk/request/request.zig");
+    const tm = @import("../../sdk/grammar/token_mask.zig");
+    const a = testing.allocator;
+    const arena = std.heap.ArenaAllocator.init(a);
+    var tb = try tm.TokenBytes.init(arena, &.{ "\"", "\\u000", ",", "]", null }, 4);
+    defer tb.deinit();
+    const cases = [_]struct { schema: []const u8, prefix: []const u8, bad: []const u8, close: []const u8, forbidden: usize, closer: usize }{
+        .{ .schema = "{\"anyOf\":[{\"type\":\"string\",\"maxLength\":1},{\"type\":\"array\",\"maxItems\":1,\"items\":{\"type\":\"boolean\"}}]}", .prefix = "\"a", .bad = "\\u000", .close = "\"", .forbidden = 1, .closer = 0 },
+        .{ .schema = "{\"anyOf\":[{\"type\":\"string\",\"maxLength\":1},{\"type\":\"array\",\"maxItems\":1,\"items\":{\"type\":\"boolean\"}}]}", .prefix = "[true", .bad = ",", .close = "]", .forbidden = 2, .closer = 3 },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, case.schema, .{});
+        defer parsed.deinit();
+        var sc: generate.SchemaConstraint = undefined;
+        try sc.initFromValue(a, parsed.value, &tb);
+        defer sc.deinit();
+        try sc.prime(case.prefix);
+        _ = try tm.buildMask(&sc.grammar, &tb, sc.mask_buf);
+        try testing.expect(!sc.mask_buf[case.forbidden]);
+        try testing.expect(sc.mask_buf[case.closer]);
+        try sc.prime(case.close);
+        try testing.expect(sc.grammar.isComplete());
+        var bad_sc: generate.SchemaConstraint = undefined;
+        try bad_sc.initFromValue(a, parsed.value, &tb);
+        defer bad_sc.deinit();
+        try bad_sc.prime(case.prefix);
+        try testing.expectError(error.InvalidSchemaPrefix, bad_sc.prime(case.bad));
+    }
 }
