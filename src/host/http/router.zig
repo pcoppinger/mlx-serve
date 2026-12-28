@@ -622,7 +622,7 @@ pub fn handleConnection(
     const body_model = if (resident_only or isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
     const resident_request = if (resident_only)
         std.json.parseFromSlice(struct { model: []const u8 }, allocator, request_body, .{ .ignore_unknown_fields = true }) catch
-            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Resident-only chat requires an explicit default model id", 400)
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Resident-only chat requires an explicit model id", 400)
     else
         null;
     defer if (resident_request) |parsed| parsed.deinit();
@@ -631,7 +631,7 @@ pub fn handleConnection(
         body_model orelse queryModel(&query_model_buf, raw_path) orelse "",
     );
     if (resident_only and requested_model_id.len == 0) {
-        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Resident-only chat requires an explicit default model id", 400);
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Resident-only chat requires an explicit model id", 400);
     }
     if (guarded and !@import("../api/models.zig").guardedModelId(requested_model_id)) {
         return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Guarded embeddings require an explicit local encoder", 400);
@@ -1274,14 +1274,14 @@ test "resident-only chat header refuses non-chat methods before early dispatch" 
     try ResidentChatFixture.request("OPTIONS", "/v1/chat/completions", "", "", "HTTP/1.1 204", "No Content");
 }
 
-test "resident-only chat requires an explicit ready default without fallback" {
+test "managed chat guard borrows only the exact ready model without fallback" {
     const t = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
     const Scheduler = @import("../gpu_thread/scheduler.zig").Scheduler;
     const reg = try ModelRegistry.init(t.allocator, io, null, 2, 100, null);
     defer reg.deinit();
     const chat = try reg.registerStub("org/chat", "org/chat", 50);
-    _ = try reg.registerStub("another-chat", "another-chat", 20);
+    const other_chat = try reg.registerStub("another-chat", "another-chat", 20);
     try reg.setDefault(chat.id);
 
     var sch: Scheduler = undefined;
@@ -1298,10 +1298,10 @@ test "resident-only chat requires an explicit ready default without fallback" {
 
     const path = "/v1/chat/completions";
     const header = "X-MLX-Resident-Only: true\r\n";
-    try ResidentChatFixture.request("POST", path, header, "{\"metadata\":{\"model\":\"org/chat\"}}", "HTTP/1.1 400", "explicit default model id");
-    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"org/chat\",\"model\":\"another-chat\"}", "HTTP/1.1 400", "explicit default model id");
+    try ResidentChatFixture.request("POST", path, header, "{\"metadata\":{\"model\":\"org/chat\"}}", "HTTP/1.1 400", "explicit model id");
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"org/chat\",\"model\":\"another-chat\"}", "HTTP/1.1 400", "explicit model id");
     try ResidentChatFixture.request("POST", path, header, "{\"model\":\"mlx-serve\"}", "HTTP/1.1 404", "model_not_found");
-    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"another-chat\"}", "HTTP/1.1 409", "model_not_default");
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"another-chat\"}", "HTTP/1.1 503", "model_not_loaded");
     try ResidentChatFixture.request("POST", path, header, "{\"model\":\"org\\/chat\"}", "HTTP/1.1 503", "model_not_loaded");
     try t.expect(chat.state == .unloaded);
 
@@ -1311,9 +1311,25 @@ test "resident-only chat requires an explicit ready default without fallback" {
         reg.mutex.lockUncancelable(io);
         defer reg.mutex.unlock(io);
         reg.markReadyLocked(chat, 50);
+        reg.markReadyLocked(other_chat, 20);
     }
+    try ResidentChatFixture.request("POST", path, header, "{\"model\":\"another-chat\"}", "HTTP/1.1 400", "no language model resident");
+    try t.expectEqual(@as(u32, 0), other_chat.refcount.load(.acquire));
     try ResidentChatFixture.request("POST", path, header, "{\"model\":\"org\\/chat\"}", "HTTP/1.1 400", "no language model resident");
     try t.expectEqual(@as(u32, 0), chat.refcount.load(.acquire));
+}
+
+test "preset-only voice warm refuses missing model and tunneled requests before loading" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(t.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const saved = http_server.global_registry;
+    http_server.global_registry = reg;
+    defer http_server.global_registry = saved;
+    const path = "/v1/audio/speech";
+    try ResidentChatFixture.request("POST", path, "", "{\"warm_only\":true}", "HTTP/1.1 400", "requires an exact model id");
+    try ResidentChatFixture.request("POST", path, "X-MLX-LAN: fictional-relay\r\n", "{\"warm_only\":true,\"model\":\"fictional-voice\"}", "HTTP/1.1 403", "requires direct loopback");
 }
 
 test "no-eviction embedding dispatch borrows only the selected resident encoder and unloads it exactly" {
