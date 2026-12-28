@@ -107,6 +107,7 @@ pub const Conn = struct {
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
     priority: bool = false,
+    managed_idle_only: bool = false,
     phase_trace: request_phase.Trace = .{},
     disconnect_traced: bool = false,
 
@@ -116,6 +117,7 @@ pub const Conn = struct {
         c.client = .other;
         c.priority = false;
         c.clearAblation();
+        c.managed_idle_only = false;
         c.phase_trace = .{};
         c.disconnect_traced = false;
         tuneSocket(stream.socket.handle);

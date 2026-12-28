@@ -28,6 +28,7 @@ pub const MEMORY_REFUSAL_REASON = "memory_refused";
 /// A slot that errored reports why: the MLX error latch's `error.OutOfMemory` is a memory
 /// failure the operator can act on. One helper for the three slot-drain sites.
 pub fn slotFailure(slot: *Stream) anyerror {
+    if (slot.errorNameIs("IdleOnlyBusy")) return error.IdleOnlyBusy;
     // A pre-prefill admission refusal is not an abandoned generation: the client gets a 400.
     if (slot.errorNameIs("PrefillDoesNotFit")) {
         prefill_refusal = if (slot.refused_bill) |bill| .{ .tokens = slot.prompt_len, .needed = bill[0], .available = bill[1] } else null;

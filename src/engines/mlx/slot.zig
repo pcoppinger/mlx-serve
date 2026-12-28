@@ -55,6 +55,7 @@ pub const Slot = struct {
     /// `model.drafter`). Batched decode groups slots
     /// by this field so kernels never cross model boundaries.
     model: *model_registry_mod.LoadedModel,
+    idle_only: bool = false,
     /// The prefix cache this request restores from and commits to: the model's, unless the request brought its own.
     prefix_cache: ?*prefix_cache_mod.HotPrefixCache,
 
@@ -318,6 +319,7 @@ pub const Slot = struct {
             .allocator = allocator,
             .io = io,
             .model = params.model,
+            .idle_only = params.idle_only,
             .prefix_cache = params.prefix_cache orelse params.model.prefix_cache,
             .cache = cache,
             .moe_seq_offset = 0,

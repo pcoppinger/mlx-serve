@@ -124,6 +124,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
                 gen_n = takeMergeable(&sch.gen_queue, &gen_batch, 1);
                 const window_us = if (gen_batch[0].merge) |m| m.window_us else 0;
                 if (window_us > 0 and gen_n < gen_batch.len) {
+                    sch.auxiliary_work_active = true;
                     const deadline = (std.Io.Timeout{ .duration = .{
                         .raw = .fromMicroseconds(window_us),
                         .clock = .awake,
@@ -135,6 +136,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
                     gen_n = takeMergeable(&sch.gen_queue, &gen_batch, gen_n);
                 }
             }
+            sch.auxiliary_work_active = load_req != null or unload_req != null or gen_n > 0;
         }
         _ = drainSideQueues(sch);
         if (load_req) |req| runLoadRequest(sch, req);
@@ -142,6 +144,11 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         if (load_req != null or unload_req != null) reviseHotCacheBudgets(sch, load_req == null);
         if (unload_req != null) sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
         if (gen_n > 0) runGenRequests(sch, gen_batch[0..gen_n]);
+        {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            sch.auxiliary_work_active = false;
+        }
         warm_requests.tick(sch);
         if (chatPass(sch, .main) == .shutdown) break;
     }
@@ -171,6 +178,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     var export_n: usize = 0;
     var import_batch: [4]*CacheImportRequest = undefined;
     var import_n: usize = 0;
+    var already_active: bool = undefined;
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
@@ -194,6 +202,13 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_batch[import_n] = sch.cache_import_queue.orderedRemove(0);
             import_n += 1;
         }
+        already_active = sch.auxiliary_work_active;
+        if (cleanup_n + vision_n + embed_n + export_n + import_n > 0) sch.auxiliary_work_active = true;
+    }
+    defer {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        sch.auxiliary_work_active = already_active;
     }
     for (cleanup_batch[0..cleanup_n]) |s| {
         // Decode-phase cancel: `complete()` pulled this slot straight

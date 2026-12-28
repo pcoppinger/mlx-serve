@@ -114,7 +114,17 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
         finishSlot(sch, slot, "cancelled");
         return .finished;
     }
-    if (slotHoldsForMemory(sch, slot)) return .held;
+    const holds_for_memory = slotHoldsForMemory(sch, slot);
+    if (slot.idle_only) {
+        sch.queue_mu.lockUncancelable(sch.io);
+        const busy = @import("scheduler.zig").idleOnlyBusyLocked(sch, 1);
+        sch.queue_mu.unlock(sch.io);
+        if (holds_for_memory or busy) {
+            slot.markError("IdleOnlyBusy");
+            return .errored;
+        }
+    }
+    if (holds_for_memory) return .held;
     var prefill_sw = io_util.Stopwatch.init(sch.io);
     var qsa_gap_retried = false;
     prefill: while (true) {
@@ -126,6 +136,10 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
             }
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
             if (err == error.PrefillHeldForMemory) {
+                if (slot.idle_only) {
+                    slot.markError("IdleOnlyBusy");
+                    return .errored;
+                }
                 emptySlotCache(slot);
                 if (slot.legacy_gen) |*g| {
                     g.deinit(slot.allocator);

@@ -538,7 +538,23 @@ pub fn submitNow(self: *Scheduler, params: SubmitParams) !*Slot {
     return submitWaiting(self, params, false);
 }
 
+// Caller holds queue_mu. A dequeued auxiliary job still owns the inference thread.
+pub fn idleOnlyBusyLocked(self: *const Scheduler, owning_slots: usize) bool {
+    return self.in_flight > owning_slots or self.auxiliary_work_active or
+        self.vision_queue.items.len > 0 or self.embed_queue.items.len > 0 or
+        self.cleanup_queue.items.len > 0 or self.load_queue.items.len > 0 or
+        self.gen_queue.items.len > 0 or self.unload_queue.items.len > 0 or
+        self.cache_export_queue.items.len > 0 or self.cache_import_queue.items.len > 0 or
+        self.warm_queue.items.len > 0;
+}
+
 fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
+    if (params.idle_only) {
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        if (self.shutdown.load(.acquire)) return error.Shutdown;
+        if (idleOnlyBusyLocked(self, 0)) return error.IdleOnlyBusy;
+    }
     // Construct the slot up front so we don't hold the queue mutex
     // through any allocation. Per-request `kv_quant_config` override (Wave
     // 1.A) wins over the process-level default carried on the scheduler.
@@ -566,9 +582,11 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     self.queue_mu.lockUncancelable(self.io);
     defer self.queue_mu.unlock(self.io);
 
+    if (params.idle_only and idleOnlyBusyLocked(self, 0)) return error.IdleOnlyBusy;
     var blocked: Blocked = .{};
     defer blocked.leave(&self.submit_waiting);
     while (self.in_flight >= self.queue_cap and !self.shutdown.load(.acquire)) {
+        if (params.idle_only) return error.IdleOnlyBusy;
         if (!wait) return error.QueueFull;
         blocked.enter(&self.submit_waiting);
         self.submit_cond.waitUncancelable(self.io, &self.queue_mu);
@@ -580,6 +598,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     // then claim it (released in `complete`).
     if (params.model.sessionCapacity()) |cap| {
         while (params.model.session_claims >= cap and !self.shutdown.load(.acquire)) {
+            if (params.idle_only) return error.IdleOnlyBusy;
             if (!wait) return error.QueueFull;
             blocked.enter(&self.submit_waiting);
             self.session_cond.waitUncancelable(self.io, &self.queue_mu);
@@ -1607,4 +1626,52 @@ test "batchVerdict: a +glp slot decodes serial even with speculation armed, so n
     var sch: Scheduler = undefined;
     try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
     try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
+}
+
+test "managed chat guard idle admission rejects real foreground and auxiliary queue ownership" {
+    var sch: Scheduler = undefined;
+    sch.io = std.Io.Threaded.global_single_threaded.io();
+    sch.queue_mu = .init;
+    sch.shutdown = std.atomic.Value(bool).init(false);
+    sch.in_flight = 0;
+    sch.auxiliary_work_active = false;
+    sch.vision_queue = .empty;
+    sch.embed_queue = .empty;
+    sch.cleanup_queue = .empty;
+    sch.load_queue = .empty;
+    sch.gen_queue = .empty;
+    sch.unload_queue = .empty;
+    sch.cache_export_queue = .empty;
+    sch.cache_import_queue = .empty;
+    sch.warm_queue = .empty;
+    try std.testing.expect(!idleOnlyBusyLocked(&sch, 0));
+
+    const reg = try model_registry_mod.ModelRegistry.init(std.testing.allocator, sch.io, null, 3, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("fictional", "/fictional/chat", 1);
+    var params: SubmitParams = .{
+        .model = model,
+        .prompt_ids = &.{1},
+        .sampling = undefined,
+        .eos_token_ids = &.{2},
+        .max_tokens = 1,
+        .idle_only = true,
+    };
+    sch.in_flight = 1;
+    try std.testing.expectError(error.IdleOnlyBusy, sch.submit(params));
+    try std.testing.expect(!idleOnlyBusyLocked(&sch, 1));
+    sch.in_flight = 2;
+    try std.testing.expect(idleOnlyBusyLocked(&sch, 1));
+    sch.in_flight = 0;
+    try std.testing.expectError(error.ModelNotReady, sch.submit(params));
+    sch.auxiliary_work_active = true;
+    try std.testing.expectError(error.IdleOnlyBusy, sch.submit(params));
+    sch.auxiliary_work_active = false;
+    var queued: [1]*GenRequest = undefined;
+    var request: GenRequest = undefined;
+    sch.gen_queue = .initBuffer(&queued);
+    sch.gen_queue.appendAssumeCapacity(&request);
+    try std.testing.expectError(error.IdleOnlyBusy, sch.submit(params));
+    params.idle_only = false;
+    try std.testing.expectError(error.ModelNotReady, sch.submit(params));
 }

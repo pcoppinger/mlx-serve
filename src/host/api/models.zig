@@ -851,6 +851,10 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
         };
         const requested_path = requested_id;
         requested_id = registry.registerByPath(stream.io, requested_path, null) catch |err| switch (err) {
+            error.ModelIdPathConflict => {
+                try sendErrorResponse(allocator, stream, "409 Conflict", "model_id_conflict", "Model id is already bound to a different local model registration", 409);
+                return;
+            },
             error.ModelDirNotFound, error.InvalidModelPath => {
                 try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No loadable model directory at that path", 404);
                 return;

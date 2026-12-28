@@ -43,6 +43,7 @@ const handleLoadModelStrict = @import("../api/models.zig").handleLoadModelStrict
 const handleTranscriptions = @import("../api/audio.zig").handleTranscriptions;
 const handleSpeech = @import("../api/audio.zig").handleSpeech;
 const handleGen = @import("../media_jobs/http.zig").handleGen;
+const local_voice_preset = @import("local_voice_preset.zig");
 const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelStrict;
 const handleProps = @import("../api/props.zig").handleProps;
 const handlePropsNoModel = @import("../api/props.zig").handlePropsNoModel;
@@ -65,6 +66,7 @@ const logSafePath = @import("respond.zig").logSafePath;
 const logSafeBody = @import("respond.zig").logSafeBody;
 const findHeaderValue = @import("request.zig").findHeaderValue;
 const apiKeyGateApplies = @import("auth.zig").apiKeyGateApplies;
+const managed_chat = @import("managed_chat_guard.zig");
 const peerIsLoopback = @import("auth.zig").peerIsLoopback;
 const checkCacheTransferAuth = @import("auth.zig").checkCacheTransferAuth;
 const sendCacheTransferDenial = @import("auth.zig").sendCacheTransferDenial;
@@ -343,9 +345,22 @@ pub fn handleConnection(
         }
     }
 
-    const resident_header = findHeaderValue(request[0..header_end_pos], "x-mlx-resident-only");
+    const guard_route = managed_chat.route(
+        method,
+        path,
+        findHeaderValue(request[0..header_end_pos], "x-mlx-resident-only"),
+        findHeaderValue(request[0..header_end_pos], "x-mlx-idle-only"),
+        peerIsLoopback(stream) and !isTunneledRequest(request[0..header_end_pos]),
+    );
+    switch (guard_route) {
+        .remote_refused => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Managed chat requires a direct loopback connection", 403),
+        .invalid => |body| return sendResponse(stream, "400 Bad Request", "application/json", body),
+        else => {},
+    }
     const token_count = std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/token-count");
-    const resident_only = resident_header != null or token_count;
+    const resident_only = guard_route != .ordinary or token_count;
+    stream.managed_idle_only = guard_route == .idle_chat;
+    defer stream.managed_idle_only = false;
 
     // ── LAN sharing gate. With sharing ON and no --api-key set, a non-loopback
     //    client gets exactly the shared inference surface: allowlisted routes
@@ -365,9 +380,40 @@ pub fn handleConnection(
         }
     }
 
-    if (resident_header) |value| {
-        if (!std.mem.eql(u8, value, "true") or !std.mem.eql(u8, method, "POST") or !(isRoute(path, "/v1/chat/completions") or token_count)) {
-            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "X-MLX-Resident-Only: true is supported on POST chat and chat token-count endpoints", 400);
+    if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/speech")) {
+        const preset_model = local_voice_preset.requestedModel(allocator, request_body) catch {
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Preset warm-up requires an exact model id and valid JSON", 400);
+        };
+        if (preset_model) |model_id| {
+            defer allocator.free(model_id);
+            if (!peerIsLoopback(stream) or isTunneledRequest(request[0..header_end_pos])) {
+                return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Voice preset warm-up requires direct loopback", 403);
+            }
+            const configured = @import("../../env.zig").span(.MLX_SERVE_LOCAL_VOICE_PRESET) orelse {
+                return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "warm_only requires ref_audio", 400);
+            };
+            const preset = local_voice_preset.load(stream.io, allocator, configured, model_id) catch |err| return switch (err) {
+                error.PresetModelMismatch => sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Requested model does not match the local voice preset", 400),
+                else => sendErrorResponse(allocator, stream, "503 Service Unavailable", "voice_preset_unavailable", "Local voice preset is unavailable", 503),
+            };
+            defer preset.deinit();
+            const voice_model = registry.borrowReadyExact(model_id) catch {
+                return sendErrorResponse(allocator, stream, "503 Service Unavailable", "model_not_loaded", "Voice preset model is not currently loaded", 503);
+            };
+            defer registry.release(voice_model);
+            const architecture = if (voice_model.config) |config| config.model_type else voice_model.arch_hint;
+            if (!std.mem.eql(u8, architecture, "qwen3_tts") or voice_model.media_plugin == null) {
+                return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Voice preset warm-up requires a speaker encoder", 400);
+            }
+            // Only the plugin's warm path receives the owner reference. Never forward it,
+            // add it to a normal synthesis request, or expose it in a response.
+            const warm_body = try std.json.Stringify.valueAlloc(allocator, .{
+                .model = model_id,
+                .warm_only = true,
+                .ref_audio = preset.value.ref_audio,
+            }, .{});
+            defer allocator.free(warm_body);
+            return handleGen(allocator, stream, warm_body, voice_model, .speech);
         }
     }
 
@@ -718,7 +764,7 @@ pub fn handleConnection(
         }
     }
     const acquired = if (resident_only)
-        if (mlx.gpuContextLost()) error.GpuContextLost else registry.borrowResidentDefault(requested_model_id)
+        if (mlx.gpuContextLost()) error.GpuContextLost else if (guard_route != .ordinary) registry.borrowReadyExact(requested_model_id) else registry.borrowResidentDefault(requested_model_id)
     else if (guarded)
         registry.borrowGuardedEncoder(requested_model_id)
     else
@@ -738,7 +784,7 @@ pub fn handleConnection(
         return;
     };
     // A status read must not look like use — see `isStatusRoute`.
-    const status_read = isStatusRoute(method, path);
+    const status_read = token_count or isStatusRoute(method, path);
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
 
     // ── Phase C: handlers take `lm` directly and extract their own
@@ -947,10 +993,7 @@ fn isResident(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
 /// What the handler at `path` would refuse `body` for before reading the model, or null: the handler's own check.
 fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []const u8) ?[]const u8 {
     const check: *const fn (std.json.ObjectMap) ?[]const u8 =
-        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason
-        else return null;
+        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason else return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
     defer parsed.deinit();
     if (parsed.value != .object) return "Request body must be a JSON object";

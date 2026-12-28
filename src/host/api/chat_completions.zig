@@ -8,6 +8,7 @@ const schemaContinuationRequested = @import("request_text.zig").schemaContinuati
 const requestPhaseSpecModes = @import("request_options.zig").requestPhaseSpecModes;
 const bindSchemaReasoningBudget = @import("../chat/reasoning/request.zig").bindSchemaReasoningBudget;
 const std = @import("std");
+const managed_chat = @import("../http/managed_chat_guard.zig");
 const ablation = @import("ablation.zig");
 const schema_check = @import("schema_check.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -201,9 +202,10 @@ pub fn handleChatRequest(
     }
     const messages_val = root.get("messages").?;
     // Counting is CPU-only. Refuse media before decoding or encoding it.
-    if (count_only) for (messages_val.array.items) |msg| {
+    if (count_only or stream.managed_idle_only) for (messages_val.array.items) |msg| {
         if (msg != .object or (if (msg.object.get("content")) |v| v != .string and v != .null else false)) {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Chat token counting requires text-only messages", 400);
+            const message = if (count_only) "Chat token counting requires text-only messages" else "Idle-only chat requires text-only messages";
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
             return;
         }
     };
@@ -876,7 +878,13 @@ pub fn handleChatRequest(
 
     // Clamp max_tokens first: the memory guard bills the reserved generation headroom, and an
     // omitted max_tokens is the maxInt(u32)/4 sentinel.
-    const effective_max_tokens = clampMaxTokens(max_tokens, prompt_ids.len, effective_ctx);
+    const capped_max_tokens = if (stream.managed_idle_only)
+        @min(max_tokens, managed_chat.explicitBackgroundCap(requested_max_tokens, is_stream) orelse {
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Idle-only chat requires a positive explicit token cap and non-streaming output", 400);
+        })
+    else
+        max_tokens;
+    const effective_max_tokens = clampMaxTokens(capped_max_tokens, prompt_ids.len, effective_ctx);
 
     // Check if attention computation would exceed GPU memory.
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, false, kv_quant_override, lm, enable_mtp, mm.bytes(config))) return;
@@ -1031,6 +1039,10 @@ pub fn handleChatRequest(
         };
     } else {
         handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, speech_ask) catch |err| {
+            if (err == error.IdleOnlyBusy) {
+                try sendResponse(stream, "409 Conflict", "application/json", managed_chat.busy);
+                return;
+            }
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };

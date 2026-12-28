@@ -481,7 +481,6 @@ pub const LoadedModel = struct {
             self.config = null;
         }
     }
-
 };
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -737,19 +736,26 @@ pub const ModelRegistry = struct {
         if (base.len == 0) return error.InvalidModelPath;
         const stem = if (std.mem.endsWith(u8, base, ".gguf") and base.len > ".gguf".len) base[0 .. base.len - ".gguf".len] else base;
         var hub_buf: [256]u8 = undefined;
-        const reg_id = id orelse hubCacheRepoId(&hub_buf, trimmed) orelse stem;
+        const snapshot_id = if (id == null) hubCacheRepoId(&hub_buf, trimmed) else null;
+        const reg_id = id orelse snapshot_id orelse stem;
 
         // Fast path: already registered (discovered, --model, or a previous
         // register-by-path). No filesystem touch.
         {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            if (self.entries.get(reg_id)) |existing| return existing.id;
+            if (self.entries.get(reg_id)) |existing| {
+                if (snapshot_id != null and !std.mem.eql(u8, trimmed, existing.path)) return error.ModelIdPathConflict;
+                return existing.id;
+            }
         }
 
         // A discovery entry may hold this path under an org/name id whose
         // basename differs — resolve by path before probing the filesystem.
-        if (self.peekByPath(trimmed)) |existing| return existing.id;
+        if (self.peekByPath(trimmed)) |existing| {
+            if (snapshot_id != null and !std.mem.eql(u8, existing.id, reg_id)) return error.ModelIdPathConflict;
+            return existing.id;
+        }
 
         const probe = try model_discovery.probeModelDir(io, self.allocator, trimmed);
         defer self.allocator.free(probe.model_type);
@@ -757,7 +763,10 @@ pub const ModelRegistry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         // Re-check under the lock — another conn thread may have raced us.
-        if (self.entries.get(reg_id)) |existing| return existing.id;
+        if (self.entries.get(reg_id)) |existing| {
+            if (snapshot_id != null and !std.mem.eql(u8, trimmed, existing.path)) return error.ModelIdPathConflict;
+            return existing.id;
+        }
         const stub = try self.registerStubWithArch(reg_id, trimmed, probe.bytes_on_disk, probe.model_type);
         return stub.id;
     }
@@ -942,6 +951,17 @@ pub const ModelRegistry = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.entries.get(id) orelse return error.UnknownModelId;
         if (entry.state != .ready or self.guarded_encoder != entry) return error.NotLoaded;
+        _ = entry.refcount.fetchAdd(1, .acq_rel);
+        return entry;
+    }
+
+    /// Borrow the exact already-ready model without alias resolution or a load.
+    pub fn borrowReadyExact(self: *ModelRegistry, id: []const u8) !*LoadedModel {
+        if (id.len == 0) return error.UnknownModelId;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.entries.get(id) orelse return error.UnknownModelId;
+        if (entry.state != .ready) return error.NotLoaded;
         _ = entry.refcount.fetchAdd(1, .acq_rel);
         return entry;
     }
@@ -1881,6 +1901,10 @@ test "ModelRegistry: a Hugging Face hub-cache snapshot registers under its repo 
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/{s}/", .{ root, snap });
     defer testing.allocator.free(path);
     try testing.expectEqualStrings("OpensourceWTF/Next-EXL3", try reg.registerByPath(io, path, null));
+    try testing.expectEqualStrings("OpensourceWTF/Next-EXL3", try reg.registerByPath(io, path, null));
+    const other = try std.fmt.allocPrint(testing.allocator, "{s}/hub/models--OpensourceWTF--Next-EXL3/snapshots/1234567890abcdef1234567890abcdef12345678", .{root});
+    defer testing.allocator.free(other);
+    try testing.expectError(error.ModelIdPathConflict, reg.registerByPath(io, other, null));
 
     var id_buf: [256]u8 = undefined;
     // No org; a folder that is not a commit, or not under `snapshots`, keeps its own name.
