@@ -39,7 +39,7 @@ pub fn surfaceFor(path: []const u8) Surface {
     inline for (routes) |route| if (std.mem.eql(u8, path, route[0])) return route[1];
     return .other;
 }
-pub const ids_shared = @import("shared.zig").Shared(std.atomic.Value(u64), "request_phase_ids", .init(1));
+pub const ids_shared = @import("shared.zig").Shared(std.atomic.Value(u64), "request_phase_ids", .init(1), @This());
 
 pub fn enabled() bool {
     return @import("../../env.zig").one(.MLX_SERVE_REQUEST_PHASE_TRACE);

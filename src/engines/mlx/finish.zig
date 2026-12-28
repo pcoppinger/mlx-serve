@@ -142,7 +142,7 @@ pub fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: anytype, outcome: met
 fn countSlot(m: *metrics_mod.Metrics, slot: anytype, outcome: metrics_mod.Outcome) bool {
     if (slot.metrics_recorded) return false;
     slot.metrics_recorded = true;
-    return m.recordRequest(
+    const counted = m.recordRequest(
         outcome,
         slot.first_token_ns,
         slot.prefill_ns,
@@ -153,6 +153,7 @@ fn countSlot(m: *metrics_mod.Metrics, slot: anytype, outcome: metrics_mod.Outcom
         slot.model.id,
     );
     if (comptime @hasField(@TypeOf(slot.*), "phase_trace")) slot.phase_trace.emit(slot.io, .terminal_accounted, 0, 0);
+    return counted;
 }
 
 /// Both writes are `.seq_cst` inside the bracket, as are the sampler's loads: a sample that sees either one also

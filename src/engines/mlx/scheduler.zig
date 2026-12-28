@@ -1492,7 +1492,7 @@ test "a load refused for memory leaves the registry unlocked and the entry unloa
     sch.ane = false;
     sch.ane_slots = 0;
 
-    try t.expectError(error.NotEnoughMemory, ensureLoadedOnce(&sch, "cold"));
+    try t.expectError(error.NotEnoughMemory, ensureLoadedOnce(&sch, "cold", false));
     try t.expect(reg.mutex.state.load(.acquire) == .unlocked);
     try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
     try t.expectEqual(@as(u32, 0), cold.refcount.load(.acquire));
@@ -1658,20 +1658,20 @@ test "managed chat guard idle admission rejects real foreground and auxiliary qu
         .idle_only = true,
     };
     sch.in_flight = 1;
-    try std.testing.expectError(error.IdleOnlyBusy, sch.submit(params));
+    try std.testing.expectError(error.IdleOnlyBusy, submit(&sch, params));
     try std.testing.expect(!idleOnlyBusyLocked(&sch, 1));
     sch.in_flight = 2;
     try std.testing.expect(idleOnlyBusyLocked(&sch, 1));
     sch.in_flight = 0;
-    try std.testing.expectError(error.ModelNotReady, sch.submit(params));
+    try std.testing.expectError(error.ModelNotReady, submit(&sch, params));
     sch.auxiliary_work_active = true;
-    try std.testing.expectError(error.IdleOnlyBusy, sch.submit(params));
+    try std.testing.expectError(error.IdleOnlyBusy, submit(&sch, params));
     sch.auxiliary_work_active = false;
     var queued: [1]*GenRequest = undefined;
     var request: GenRequest = undefined;
     sch.gen_queue = .initBuffer(&queued);
     sch.gen_queue.appendAssumeCapacity(&request);
-    try std.testing.expectError(error.IdleOnlyBusy, sch.submit(params));
+    try std.testing.expectError(error.IdleOnlyBusy, submit(&sch, params));
     params.idle_only = false;
-    try std.testing.expectError(error.ModelNotReady, sch.submit(params));
+    try std.testing.expectError(error.ModelNotReady, submit(&sch, params));
 }
